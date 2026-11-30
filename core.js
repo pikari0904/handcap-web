@@ -1,0 +1,403 @@
+// handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
+// Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
+
+export const ALGO_VERSION = "0.2.0-web";
+export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
+export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
+export const DYNAMIC = ["s3s", "s3o"];
+export const FINGERS = ["index", "middle", "ring", "little"];
+const LM_FINGER = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+const N_SHARED = 29, N_ANG = 20, N_LOCAL = 26;
+const UP = [0, 0, -1];
+const D2R = Math.PI / 180, R2D = 180 / Math.PI;
+
+// ChArUco の角の番号 → 盤の座標 [mm]
+export function cornerObj(id) {
+  const n = SHEET.cols - 1;
+  return [((id % n) + 1) * SHEET.sq, (Math.floor(id / n) + 1) * SHEET.sq, 0];
+}
+
+// ---------- 小さな線形代数 ----------
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scl = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const norm = (a) => Math.hypot(a[0], a[1], a[2]);
+const unit = (a) => scl(a, 1 / (norm(a) || 1e-12));
+const mv = (M, v) => [M[0] * v[0] + M[1] * v[1] + M[2] * v[2], M[3] * v[0] + M[4] * v[1] + M[5] * v[2], M[6] * v[0] + M[7] * v[1] + M[8] * v[2]];
+const mm = (A, B) => { const C = new Array(9); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[3 * i + j] = A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]; return C; };
+const median = (a) => { const s = Float64Array.from(a).sort(); const n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN; };
+
+export function rotvecToR(r) {
+  const th = Math.hypot(r[0], r[1], r[2]);
+  if (th < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const k = [r[0] / th, r[1] / th, r[2] / th], c = Math.cos(th), s = Math.sin(th), v = 1 - c;
+  return [c + k[0] * k[0] * v, k[0] * k[1] * v - k[2] * s, k[0] * k[2] * v + k[1] * s,
+    k[1] * k[0] * v + k[2] * s, c + k[1] * k[1] * v, k[1] * k[2] * v - k[0] * s,
+    k[2] * k[0] * v - k[1] * s, k[2] * k[1] * v + k[0] * s, c + k[2] * k[2] * v];
+}
+export function RtoRotvec(R) {
+  const c = Math.min(1, Math.max(-1, (R[0] + R[4] + R[8] - 1) / 2)), th = Math.acos(c);
+  if (th < 1e-9) return [0, 0, 0];
+  if (Math.sin(th) < 1e-6) { // 180° 付近
+    const d = [Math.sqrt(Math.max(0, (R[0] + 1) / 2)), Math.sqrt(Math.max(0, (R[4] + 1) / 2)), Math.sqrt(Math.max(0, (R[8] + 1) / 2))];
+    if (R[1] < 0) d[1] = -d[1]; if (R[2] < 0) d[2] = -d[2];
+    return scl(unit(d), th);
+  }
+  const v = [R[7] - R[5], R[2] - R[6], R[3] - R[1]];
+  return scl(v, th / (2 * Math.sin(th)));
+}
+
+// ---------- 手のモデル（handmodel.py と同じ） ----------
+const mirrorY = (hand) => hand === "right" ? -1 : 1;
+
+function unpackShared(s) {
+  const mcp = [[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]], [s[0], s[9], s[10]]];
+  const L = [[s[11], s[12], s[13]], [s[14], s[15], s[16]], [s[17], s[18], s[19]], [s[20], s[21], s[22]]];
+  return { mcp, L, cmc: [s[23], s[24], s[25]], LT: [s[26], s[27], s[28]] };
+}
+function packShared(mcp, L, cmc, LT) {
+  return [...mcp[0], ...mcp[1], ...mcp[2], mcp[3][1], mcp[3][2], ...L.flat(), ...cmc, ...LT];
+}
+function rotAbout(axis, v, th) {
+  const c = Math.cos(th), s = Math.sin(th);
+  return add(add(scl(v, c), scl(cross(axis, v), s)), scl(axis, dot(axis, v) * (1 - c)));
+}
+export function fk(s, a) {
+  const { mcp, L, cmc, LT } = unpackShared(s);
+  const P = new Array(21);
+  P[0] = [0, 0, 0];
+  for (let k = 0; k < 4; k++) {
+    const ab = a[4 * k], u = [Math.cos(ab), Math.sin(ab), 0];
+    let phi = 0, p = mcp[k];
+    P[LM_FINGER[k][0]] = p;
+    for (let j = 0; j < 3; j++) {
+      phi += a[4 * k + 1 + j];
+      p = add(p, scl([Math.cos(phi) * u[0], Math.cos(phi) * u[1], -Math.sin(phi)], L[k][j]));
+      P[LM_FINGER[k][j + 1]] = p;
+    }
+  }
+  const [yaw, pitch, tm, ti] = [a[16], a[17], a[18], a[19]];
+  const d0 = [Math.cos(pitch) * Math.cos(yaw), Math.cos(pitch) * Math.sin(yaw), -Math.sin(pitch)];
+  const w = unit(cross([0, 0, 1], d0));
+  const d1 = rotAbout(w, d0, tm), d2 = rotAbout(w, d1, ti);
+  P[1] = cmc; P[2] = add(cmc, scl(d0, LT[0])); P[3] = add(P[2], scl(d1, LT[1])); P[4] = add(P[3], scl(d2, LT[2]));
+  return P;
+}
+export function toWorld(s, pose, a, hand) {
+  const R = rotvecToR(pose), my = mirrorY(hand), t = [pose[3], pose[4], pose[5]];
+  return fk(s, a).map((p) => add(mv(R, [p[0], my * p[1], p[2]]), t));
+}
+
+function palmBasis(X, dorsal) {
+  const W = X[0], I = X[5], Lm = X[17];
+  const y = unit(sub(Lm, I));
+  let n = cross(sub(I, W), sub(Lm, W));
+  n = unit(sub(n, scl(y, dot(n, y))));
+  if (dot(n, dorsal) < 0) n = scl(n, -1);
+  const c = [5, 9, 13, 17].reduce((acc, i) => add(acc, scl(X[i], 0.25)), [0, 0, 0]);
+  let f = sub(c, W);
+  f = unit(sub(sub(f, scl(y, dot(f, y))), scl(n, dot(f, n))));
+  return [f, y, n]; // 列ベクトル（世界座標）
+}
+function anglesFromPoints(P) {
+  const ang = new Array(N_ANG).fill(0);
+  for (let k = 0; k < 4; k++) {
+    const q = LM_FINGER[k].map((i) => P[i]);
+    const s = [sub(q[1], q[0]), sub(q[2], q[1]), sub(q[3], q[2])];
+    const ab = Math.atan2(s[0][1], s[0][0]), u = [Math.cos(ab), Math.sin(ab), 0];
+    const phi = s.map((v) => Math.atan2(-v[2], dot(v, u)));
+    ang.splice(4 * k, 4, ab, phi[0], phi[1] - phi[0], phi[2] - phi[1]);
+  }
+  const t = [1, 2, 3, 4].map((i) => P[i]);
+  const d = [sub(t[1], t[0]), sub(t[2], t[1]), sub(t[3], t[2])];
+  const d0 = unit(d[0]);
+  const bend = (a, b) => Math.acos(Math.min(1, Math.max(-1, dot(a, b) / norm(a) / norm(b))));
+  ang.splice(16, 4, Math.atan2(d0[1], d0[0]), Math.asin(Math.min(1, Math.max(-1, -d0[2]))), bend(d[0], d[1]), bend(d[1], d[2]));
+  return ang;
+}
+function initFromPoints(X, dorsal, hand) {
+  const [bx, by, bz] = palmBasis(X, dorsal);
+  const P = X.map((p) => { const v = sub(p, X[0]); return [dot(v, bx), dot(v, by), dot(v, bz)]; });
+  const my = mirrorY(hand);
+  const R = [bx[0], my * by[0], bz[0], bx[1], my * by[1], bz[1], bx[2], my * by[2], bz[2]];
+  return { P, pose: [...RtoRotvec(R), ...X[0]], ang: anglesFromPoints(P) };
+}
+function sharedFromPoints(Ps) {
+  const med3 = (i) => [0, 1, 2].map((c) => median(Ps.map((P) => P[i][c])));
+  const mcp = LM_FINGER.map((f) => med3(f[0]));
+  const L = LM_FINGER.map((f) => [0, 1, 2].map((j) => median(Ps.map((P) => norm(sub(P[f[j + 1]], P[f[j]]))))));
+  const LT = [0, 1, 2].map((j) => median(Ps.map((P) => norm(sub(P[j + 2], P[j + 1])))));
+  return packShared(mcp, L, med3(1), LT);
+}
+
+// ---------- カメラ ----------
+// 画素 → ゆがみを取り除いた正規化座標（k1, k2, p1, p2, k3）
+export function undistort(u, v, K, dist) {
+  const [fx, cx, fy, cy] = [K[0], K[2], K[4], K[5]];
+  const [k1, k2, p1, p2, k3] = [dist[0] || 0, dist[1] || 0, dist[2] || 0, dist[3] || 0, dist[4] || 0];
+  const x0 = (u - cx) / fx, y0 = (v - cy) / fy;
+  let x = x0, y = y0;
+  for (let i = 0; i < 20; i++) {
+    const r2 = x * x + y * y, rad = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    const dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x), dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+    x = (x0 - dx) / rad; y = (y0 - dy) / rad;
+  }
+  return [x, y];
+}
+export function projectPx(X, R, t, K, dist) {
+  const c = add(mv(R, X), t), x = c[0] / c[2], y = c[1] / c[2];
+  const [k1, k2, p1, p2, k3] = [dist[0] || 0, dist[1] || 0, dist[2] || 0, dist[3] || 0, dist[4] || 0];
+  const r2 = x * x + y * y, rad = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+  const xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x), yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+  return [K[0] * xd + K[2], K[4] * yd + K[5]];
+}
+
+// ---------- 三角測量 ----------
+function smallestEigvec4(M) { // 対称 4×4、ヤコビ法
+  const A = M.map((r) => r.slice()), V = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0;
+    for (let p = 0; p < 4; p++) for (let q = p + 1; q < 4; q++) off += A[p][q] * A[p][q];
+    if (off < 1e-30) break;
+    for (let p = 0; p < 4; p++) for (let q = p + 1; q < 4; q++) {
+      if (Math.abs(A[p][q]) < 1e-300) continue;
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < 4; k++) { const a = A[k][p], b = A[k][q]; A[k][p] = c * a - s * b; A[k][q] = s * a + c * b; }
+      for (let k = 0; k < 4; k++) { const a = A[p][k], b = A[q][k]; A[p][k] = c * a - s * b; A[q][k] = s * a + c * b; }
+      for (let k = 0; k < 4; k++) { const a = V[k][p], b = V[k][q]; V[k][p] = c * a - s * b; V[k][q] = s * a + c * b; }
+    }
+  }
+  let m = 0; for (let i = 1; i < 4; i++) if (A[i][i] < A[m][m]) m = i;
+  return [V[0][m], V[1][m], V[2][m], V[3][m]];
+}
+export function triangulate(seq, f, thr = 12) {
+  const F = seq.Rs.length, X = [];
+  for (let j = 0; j < 21; j++) {
+    let use = []; for (let i = 0; i < F; i++) if (seq.w[i][j] > 0) use.push(i);
+    let Xj = null;
+    for (let it = 0; it < 3 && use.length >= 3; it++) {
+      const M = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+      for (const i of use) {
+        const R = seq.Rs[i], t = seq.ts[i], P = [[R[0], R[1], R[2], t[0]], [R[3], R[4], R[5], t[1]], [R[6], R[7], R[8], t[2]]];
+        const [x, y] = seq.obs[i][j];
+        for (const row of [P[2].map((v, k) => x * v - P[0][k]), P[2].map((v, k) => y * v - P[1][k])])
+          for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) M[a][b] += row[a] * row[b];
+      }
+      const h = smallestEigvec4(M);
+      Xj = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+      const nu = [];
+      for (let i = 0; i < F; i++) {
+        if (!(seq.w[i][j] > 0)) continue;
+        const c = add(mv(seq.Rs[i], Xj), seq.ts[i]);
+        const e = Math.hypot(c[0] / c[2] - seq.obs[i][j][0], c[1] / c[2] - seq.obs[i][j][1]) * f;
+        if (e < thr) nu.push(i);
+      }
+      if (nu.length === use.length) break;
+      use = nu;
+    }
+    if (!Xj) throw new Error("三角測量できない点があります（手が写っているコマが少なすぎます）");
+    X.push(Xj);
+  }
+  return X;
+}
+
+// ---------- 当てはめ（ブロック構造のレーベンバーグ・マーカート法、soft-L1） ----------
+function cholSolve(A, b, n) {
+  const L = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) {
+    let s = A[i * n + j];
+    for (let k = 0; k < j; k++) s -= L[i * n + k] * L[j * n + k];
+    if (i === j) { if (s <= 0) return null; L[i * n + i] = Math.sqrt(s); } else L[i * n + j] = s / L[j * n + j];
+  }
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) { let s = b[i]; for (let k = 0; k < i; k++) s -= L[i * n + k] * y[k]; y[i] = s / L[i * n + i]; }
+  const x = new Float64Array(n);
+  for (let i = n - 1; i >= 0; i--) { let s = y[i]; for (let k = i + 1; k < n; k++) s -= L[k * n + i] * x[k]; x[i] = s / L[i * n + i]; }
+  return x;
+}
+
+// blocks: [{n, x0, res(shared, local) → Float64Array, lo?, hi?}]、nS：共通の変数の数
+export function lm({ nS, s0, blocks, fs = 3, maxIt = 100 }) {
+  let s = Float64Array.from(s0), xs = blocks.map((b) => Float64Array.from(b.x0));
+  const nTot = nS + blocks.reduce((a, b) => a + b.n, 0);
+  const offs = []; { let o = nS; for (const b of blocks) { offs.push(o); o += b.n; } }
+  const rho = (r) => 2 * fs * fs * (Math.sqrt(1 + (r / fs) ** 2) - 1);
+  const evalAll = (s, xs) => blocks.map((b, k) => b.res(s, xs[k]));
+  const costOf = (R) => R.reduce((a, r) => { let c = 0; for (const v of r) c += rho(v); return a + c; }, 0);
+  const clamp = (b, x) => { if (b.lo) for (let i = 0; i < b.n; i++) x[i] = Math.min(b.hi[i], Math.max(b.lo[i], x[i])); return x; };
+  let R = evalAll(s, xs), cost = costOf(R), lam = 1e-3;
+  for (let it = 0; it < maxIt; it++) {
+    const N = new Float64Array(nTot * nTot), g = new Float64Array(nTot);
+    // 共通の変数のヤコビアン（全ブロック）
+    const Js = blocks.map((b, k) => Array.from({ length: nS }, () => null));
+    for (let j = 0; j < nS; j++) {
+      const h = 1e-5 * (1 + Math.abs(s[j])), sp = Float64Array.from(s); sp[j] += h;
+      blocks.forEach((b, k) => { const r2 = b.res(sp, xs[k]); const col = new Float64Array(r2.length); for (let i = 0; i < r2.length; i++) col[i] = (r2[i] - R[k][i]) / h; Js[k][j] = col; });
+    }
+    blocks.forEach((b, k) => {
+      const r = R[k], m = r.length, W = new Float64Array(m);
+      for (let i = 0; i < m; i++) W[i] = 1 / Math.sqrt(1 + (r[i] / fs) ** 2);
+      const Jl = [];
+      for (let j = 0; j < b.n; j++) {
+        const h = 1e-5 * (1 + Math.abs(xs[k][j])), xp = Float64Array.from(xs[k]); xp[j] += h;
+        const r2 = b.res(s, xp), col = new Float64Array(m);
+        for (let i = 0; i < m; i++) col[i] = (r2[i] - r[i]) / h;
+        Jl.push(col);
+      }
+      const cols = [...Js[k], ...Jl], idx = [...Array(nS).keys()].concat(Array.from({ length: b.n }, (_, j) => offs[k] + j));
+      for (let a = 0; a < cols.length; a++) {
+        const ca = cols[a], ia = idx[a];
+        let ga = 0; for (let i = 0; i < m; i++) ga += ca[i] * W[i] * r[i];
+        g[ia] += ga;
+        for (let c = a; c < cols.length; c++) {
+          const cc = cols[c]; let v = 0;
+          for (let i = 0; i < m; i++) v += ca[i] * W[i] * cc[i];
+          N[ia * nTot + idx[c]] += v; if (c !== a) N[idx[c] * nTot + ia] += v;
+        }
+      }
+    });
+    let improved = false;
+    for (let tries = 0; tries < 10; tries++) {
+      const A = Float64Array.from(N);
+      for (let i = 0; i < nTot; i++) A[i * nTot + i] += lam * Math.max(N[i * nTot + i], 1e-9);
+      const d = cholSolve(A, g.map((v) => -v), nTot);
+      if (!d) { lam *= 10; continue; }
+      const s2 = Float64Array.from(s); for (let j = 0; j < nS; j++) s2[j] += d[j];
+      const xs2 = blocks.map((b, k) => { const x = Float64Array.from(xs[k]); for (let j = 0; j < b.n; j++) x[j] += d[offs[k] + j]; return clamp(b, x); });
+      const R2 = evalAll(s2, xs2), c2 = costOf(R2);
+      if (c2 < cost) {
+        const rel = (cost - c2) / cost;
+        s = s2; xs = xs2; R = R2; cost = c2; lam = Math.max(lam / 3, 1e-9); improved = true;
+        if (rel < 1e-10) it = maxIt;
+        break;
+      }
+      lam *= 4;
+    }
+    if (!improved) break;
+  }
+  return { s, xs, R, cost };
+}
+
+function resCapture(Xw, seq, f, frames) {
+  const out = new Float64Array(frames.length * 42);
+  let o = 0;
+  for (const i of frames) {
+    const R = seq.Rs[i], t = seq.ts[i], ob = seq.obs[i], w = seq.w[i];
+    for (let j = 0; j < 21; j++) {
+      const c = add(mv(R, Xw[j]), t);
+      out[o++] = (c[0] / c[2] - ob[j][0]) * w[j] * f;
+      out[o++] = (c[1] / c[2] - ob[j][1]) * w[j] * f;
+    }
+  }
+  return out;
+}
+const evenly = (n, k) => n <= k ? [...Array(n).keys()] : Array.from({ length: k }, (_, i) => Math.round(i * (n - 1) / (k - 1)));
+const robustErr = (r, w) => { const e = []; for (let i = 0; i < r.length / 2; i++) if (w[i] > 0) e.push(r[2 * i] ** 2 + r[2 * i + 1] ** 2); return Math.sqrt(median(e)); };
+
+export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
+  const Ps = [], init = [];
+  for (const c of caps) {
+    const X = triangulate(c, f);
+    const r = initFromPoints(X, c.dorsal, hand);
+    Ps.push(r.P); init.push([...r.pose, ...r.ang]);
+    c.frames = evenly(c.Rs.length, maxFrames);
+  }
+  const s0 = sharedFromPoints(Ps);
+  const blocks = caps.map((c, k) => ({ n: N_LOCAL, x0: init[k], res: (s, x) => resCapture(toWorld(s, x.slice(0, 6), x.slice(6), hand), c, f, c.frames) }));
+  onProgress && onProgress("骨格を当てはめています");
+  const r = lm({ nS: N_SHARED, s0, blocks, fs: 3, maxIt: 60 });
+  const errs = caps.map((c, k) => robustErr(r.R[k], c.frames.flatMap((i) => c.w[i])));
+  return { shared: Array.from(r.s), poses: r.xs.map((x) => Array.from(x.slice(0, 6))), angs: r.xs.map((x) => Array.from(x.slice(6))), errs };
+}
+
+const LO = [...Array(4).fill([-35, -60, -20, -30]).flat(), -180, -90, -60, -60].map((v) => v * D2R);
+const HI = [...Array(4).fill([35, 120, 130, 100]).flat(), 180, 90, 100, 110].map((v) => v * D2R);
+
+export function fitDynamic(seq, shared, hand, f, pose0, ang0) {
+  const F = seq.Rs.length, angs = [], errs = [];
+  const sr = 12 * D2R, st = 15;
+  let x = [...pose0, ...ang0.map((v, i) => Math.min(HI[i] - 1e-3, Math.max(LO[i] + 1e-3, v)))];
+  const lo = [...Array(6).fill(-Infinity), ...LO], hi = [...Array(6).fill(Infinity), ...HI];
+  for (let i = 0; i < F; i++) {
+    if (seq.w[i].filter((v) => v > 0).length < 12) { angs.push(null); errs.push(NaN); continue; }
+    const res = (_s, v) => {
+      const r = resCapture(toWorld(shared, v.slice(0, 6), v.slice(6), hand), seq, f, [i]);
+      const out = new Float64Array(r.length + 6); out.set(r);
+      for (let k = 0; k < 3; k++) out[r.length + k] = (v[k] - pose0[k]) / sr;
+      for (let k = 3; k < 6; k++) out[r.length + k] = (v[k] - pose0[k]) / st;
+      return out;
+    };
+    const r = lm({ nS: 0, s0: [], blocks: [{ n: N_LOCAL, x0: x, res, lo, hi }], fs: 3, maxIt: 40 });
+    x = Array.from(r.xs[0]);
+    angs.push(x.slice(6));
+    errs.push(robustErr(r.R[0].subarray(0, 42), seq.w[i]));
+  }
+  return { angs, errs };
+}
+
+// ---------- 全体 ----------
+const deg = (a) => a.map((v) => Math.round(v * R2D * 10) / 10);
+const r1 = (v) => Math.round(v * 10) / 10;
+function medfilt(rows, k = 3) {
+  const h = (k - 1) >> 1;
+  return rows.map((_, i) => rows[0].map((__, c) => median(rows.slice(Math.max(0, i - h), Math.min(rows.length, i + h + 1)).map((r) => r[c]))));
+}
+
+// caps：撮影の名前 → {Rs（行優先 9 要素）, ts, obs（正規化座標 F×21×2）, w（F×21）, frames_total, board_seen}
+export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
+  const f = cam.K[0];
+  const names = STATIC.filter((s) => caps[s]);
+  const list = names.map((s) => Object.assign(caps[s], { dorsal: s === "s2p" ? [0, 0, 1] : UP }));
+  for (const s of names) if (caps[s].Rs.length < 8) throw new Error(`${s}：使えるコマが足りません（${caps[s].Rs.length} コマ）`);
+  const st = fitStatic(list, hand, f, { onProgress });
+  const A = Object.fromEntries(names.map((s, k) => [s, st.angs[k]]));
+  const P = Object.fromEntries(names.map((s, k) => [s, st.poses[k]]));
+  const restKeys = ["s2a", "s2b"].filter((s) => A[s]);
+  const avg = (arrs) => arrs[0].map((_, i) => arrs.reduce((a, x) => a + x[i], 0) / arrs.length);
+  const rest = avg(restKeys.map((s) => A[s])), pose0 = avg(restKeys.map((s) => P[s]));
+  const restDiff = restKeys.length === 2 ? Math.max(...A.s2a.map((v, i) => Math.abs(v - A.s2b[i]))) * R2D : null;
+
+  const dynA = [], dynQ = {};
+  for (const s of DYNAMIC) {
+    if (!dyn[s]) continue;
+    onProgress && onProgress(`${s}：コマごとに関節角を当てはめています`);
+    const r = fitDynamic(dyn[s], st.shared, hand, f, pose0, rest);
+    const good = r.angs.filter(Boolean);
+    if (good.length) dynA.push(medfilt(good));
+    const e = r.errs.filter(Number.isFinite);
+    dynQ[s] = { frames_total: dyn[s].frames_total, frames_used: dyn[s].Rs.length, board_seen: r1(dyn[s].board_seen * 1000) / 1000, fit_err_px: e.length ? Math.round(median(e) * 100) / 100 : null };
+  }
+  const { mcp, L, cmc, LT } = unpackShared(st.shared);
+  const all = [...dynA.flat(), ...names.map((s) => A[s])];
+  const lo = all[0].map((_, i) => Math.min(...all.map((a) => a[i]))), hi = all[0].map((_, i) => Math.max(...all.map((a) => a[i])));
+  const fingers = {};
+  FINGERS.forEach((fn, k) => {
+    const d = {
+      mcp_position_mm: mcp[k].map(r1), segment_lengths_mm: L[k].map(r1),
+      rest_deg: Object.fromEntries(["abduction", "mcp", "pip", "dip"].map((j, i) => [j, deg([rest[4 * k + i]])[0]])),
+    };
+    if (dynA.length) {
+      d.rom_deg = Object.fromEntries(["abduction", "mcp", "pip", "dip"].map((j, i) => [j, [r1(lo[4 * k + i] * R2D), r1(hi[4 * k + i] * R2D)]]));
+      const flat = dynA.flat();
+      const pr = flat.filter((a) => a[4 * k + 2] > 10 * D2R);
+      d.dip_pip_ratio = pr.length > 5 ? Math.round(pr.reduce((a, x) => a + x[4 * k + 2] * x[4 * k + 3], 0) / pr.reduce((a, x) => a + x[4 * k + 2] ** 2, 0) * 1000) / 1000 : null;
+    }
+    fingers[fn] = d;
+  });
+  const thumb = { cmc_position_mm: cmc.map(r1), segment_lengths_mm: LT.map(r1), rest_deg: Object.fromEntries(["yaw", "pitch", "mcp", "ip"].map((j, i) => [j, deg([rest[16 + i]])[0]])), note: "親指は試作の簡略モデル（中手骨の向き＋MCP・IP の屈曲）" };
+  if (dynA.length) thumb.rom_deg = Object.fromEntries(["yaw", "pitch", "mcp", "ip"].map((j, i) => [j, [r1(lo[16 + i] * R2D), r1(hi[16 + i] * R2D)]]));
+  return {
+    app: "handcap-web", algorithm_version: ALGO_VERSION, sheet: SHEET,
+    parameters: { hand, frame: "掌座標系（原点は手首の点、x 指先、y 人差し指→小指、z 手の甲。mm）", fingers, thumb, finger_thickness_mm: null, palm_heel_mm: null },
+    quality: {
+      camera: { f_px: r1(f), calib_rms_px: cam.rms != null ? Math.round(cam.rms * 1000) / 1000 : null, calib_frames: cam.frames ?? null },
+      static: Object.fromEntries(names.map((s, k) => [s, { frames_total: caps[s].frames_total, frames_used: caps[s].Rs.length, board_seen: Math.round(caps[s].board_seen * 1000) / 1000, fit_err_px: Math.round(st.errs[k] * 100) / 100 }])),
+      dynamic: dynQ,
+      rest_repeatability_max_deg: restDiff == null ? null : r1(restDiff),
+    },
+    intermediate: { camera: { K: cam.K, dist: cam.dist }, shared: st.shared, static_poses: P, static_angles_rad: A },
+  };
+}

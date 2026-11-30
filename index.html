@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>手の撮影 handcap</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a calm measuring tool used one-handed on a phone, one step at a time
+   IDEA: a precision instrument: steps as a checklist, readouts in figures, one orange pointer for "do this"
+   PICTURE: the step cards themselves, each with its own record button and live counts
+   COLOUR and TYPE: aluminium, black ink, orange pointer; Geist for figures, Noto Sans JP for words
+   LAYOUT: one column, max 640px, sticky compute bar at the bottom */
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--card:light-dark(#fff,#1d1f22);--sub:light-dark(#f3f4f5,#26292d);--ink:light-dark(#111214,#eceef0);--mut:light-dark(#5b5f66,#9ba1a9);--line:light-dark(#d5d7db,#33373d);--acc:#ff4f00;--ok:light-dark(#0b7a3b,#4fd08a);--ng:light-dark(#b42318,#ff8070)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Noto Sans JP","Geist",system-ui,sans-serif;overflow-x:clip}
+main{max-width:640px;margin:0 auto;padding:18px 14px 110px}
+h1{font-size:26px;line-height:1.2;margin:4px 0 6px}
+h2{font-size:19px;margin:0 0 8px}
+h3{font-size:16px;margin:0}
+.lead{color:var(--mut);font-size:15px;margin:0 0 14px}
+.card,.step,#result{background:var(--card);border-radius:16px;padding:14px 16px;margin:0 0 12px}
+.lib{font-size:14px;margin:2px 0;color:var(--mut)}.lib.ok{color:var(--ok)}.lib.ng{color:var(--ng)}
+.lib::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:8px}
+.hands{display:flex;gap:8px;margin:0 0 12px}
+.hand-btn{flex:1;min-height:46px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-weight:500;cursor:pointer}
+.hand-btn[aria-pressed=true]{background:var(--ink);color:var(--card);border-color:var(--ink)}
+.sh{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tag{font:500 13px "Geist","Noto Sans JP";padding:2px 10px;border-radius:99px;background:var(--sub);color:var(--mut)}
+.step.done .tag{background:var(--ok);color:#fff}
+.ins{font-size:14px;color:var(--mut);margin:6px 0 10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:0 16px;border-radius:12px;border:0;background:var(--acc);color:#fff;font:inherit;font-weight:500;cursor:pointer;flex:1}
+.btn.sec{background:var(--sub);color:var(--ink)}
+.btn:disabled{opacity:.35;cursor:default}
+.btn:focus-visible,.hand-btn:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:10px}.bar i{display:block;height:100%;width:0;background:var(--acc)}
+.sum{font:13px/1.5 "Geist","Noto Sans JP";color:var(--mut);margin:8px 0 0}
+.foot{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 14px calc(10px + env(safe-area-inset-bottom))}
+.foot .in{max-width:640px;margin:0 auto}
+.msg{font-size:14px;margin:6px 0 0;color:var(--mut)}.msg.bad{color:var(--ng)}
+table{width:100%;border-collapse:collapse;font:14px "Geist","Noto Sans JP"}th,td{text-align:left;padding:6px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+.scroll{overflow-x:auto}
+.note{font-size:13px;color:var(--mut)}
+ol{padding-left:1.2em;margin:6px 0}li{font-size:15px;margin:3px 0}
+a{color:var(--acc)}
+</style>
+</head>
+<body>
+<main>
+  <h1>手の撮影</h1>
+  <p class="lead">レバーレスの設計に使う手の寸法と動きを、スマホの動画から計算します。動画はこの端末の中だけで処理し、どこにも送りません。</p>
+
+  <div class="card">
+    <p class="lib" id="st-cv">OpenCV：待機中</p>
+    <p class="lib" id="st-mp">手の検出：待機中</p>
+    <div id="model-pick" hidden><p class="note">手の検出のモデル（hand_landmarker.task）をこの端末に保存してあれば、ここで選べます。</p><input type="file" id="model-file" accept=".task,application/octet-stream"></div>
+  </div>
+
+  <details class="card">
+    <summary><b>準備（最初に読む）</b></summary>
+    <ol>
+      <li><a href="marker_sheet.pdf">マーカーの紙（A4 横）</a>を「実際のサイズ（100%）」で普通紙に印刷し、机にテープで平らに貼る。上の目盛り 0〜150 mm を定規で確かめる。</li>
+      <li>2L のペットボトル（角型・未開封の水かお茶）を、紙の手前の辺に沿って紙の外に寝かせて置く。</li>
+      <li>明るい場所で、指輪と腕時計を外し、袖をまくる。</li>
+      <li>すべての動画を<b>同じ向き（すべて横、またはすべて縦）・ズーム 1 倍</b>で撮る。撮影前に画面を長押ししてピントを固定する。</li>
+      <li>撮影する手と反対の手でスマホを持つ。各手順の「撮影する」を押すとカメラが開き、撮り終えると自動で処理が始まる。</li>
+    </ol>
+  </details>
+
+  <div class="hands" role="group" aria-label="撮影する手">
+    <button class="hand-btn" data-hand="right" aria-pressed="true">右手</button>
+    <button class="hand-btn" data-hand="left" aria-pressed="false">左手</button>
+  </div>
+
+  <div id="steps"></div>
+  <div id="result" hidden></div>
+  <div class="row"><button class="btn sec" id="clear">この手の撮影を消す</button></div>
+  <p class="note">handcap web v0.2。撮影の結果はこのブラウザに保存されます（ほかの端末には残りません）。</p>
+</main>
+<div class="foot"><div class="in">
+  <button class="btn" id="compute" disabled style="width:100%">計算する</button>
+  <p class="msg" id="msg">1a〜2p の撮影が済むと計算できます（3s・3o は可動域に必要）。</p>
+</div></div>
+<script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.11.0-release.1/dist/opencv.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
