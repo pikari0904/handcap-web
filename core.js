@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.2.0-web";
+export const ALGO_VERSION = "0.3.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -27,7 +27,7 @@ const norm = (a) => Math.hypot(a[0], a[1], a[2]);
 const unit = (a) => scl(a, 1 / (norm(a) || 1e-12));
 const mv = (M, v) => [M[0] * v[0] + M[1] * v[1] + M[2] * v[2], M[3] * v[0] + M[4] * v[1] + M[5] * v[2], M[6] * v[0] + M[7] * v[1] + M[8] * v[2]];
 const mm = (A, B) => { const C = new Array(9); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[3 * i + j] = A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]; return C; };
-const median = (a) => { const s = Float64Array.from(a).sort(); const n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN; };
+const median = (a) => { const s = Float64Array.from(a).filter(Number.isFinite).sort(); const n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN; };
 
 export function rotvecToR(r) {
   const th = Math.hypot(r[0], r[1], r[2]);
@@ -176,7 +176,7 @@ function smallestEigvec4(M) { // 対称 4×4、ヤコビ法
 export function triangulate(seq, f, thr = 12) {
   const F = seq.Rs.length, X = [];
   for (let j = 0; j < 21; j++) {
-    let use = []; for (let i = 0; i < F; i++) if (seq.w[i][j] > 0) use.push(i);
+    let use = []; for (let i = 0; i < F; i++) if (seq.w[i][j] > 0 && Number.isFinite(seq.obs[i][j][0]) && Number.isFinite(seq.obs[i][j][1])) use.push(i);
     let Xj = null;
     for (let it = 0; it < 3 && use.length >= 3; it++) {
       const M = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
@@ -198,7 +198,7 @@ export function triangulate(seq, f, thr = 12) {
       if (nu.length === use.length) break;
       use = nu;
     }
-    if (!Xj) throw new Error("三角測量できない点があります（手が写っているコマが少なすぎます）");
+    if (!Xj || !Xj.every(Number.isFinite)) throw new Error(`${seq.name || ""}：三角測量できない点があります（${j} 番の点。手が写っているコマが少なすぎます）`);
     X.push(Xj);
   }
   return X;
@@ -227,8 +227,10 @@ export function lm({ nS, s0, blocks, fs = 3, maxIt = 100 }) {
   const rho = (r) => 2 * fs * fs * (Math.sqrt(1 + (r / fs) ** 2) - 1);
   const evalAll = (s, xs) => blocks.map((b, k) => b.res(s, xs[k]));
   const costOf = (R) => R.reduce((a, r) => { let c = 0; for (const v of r) c += rho(v); return a + c; }, 0);
+  const finite = (R) => R.every((r) => r.every(Number.isFinite));
   const clamp = (b, x) => { if (b.lo) for (let i = 0; i < b.n; i++) x[i] = Math.min(b.hi[i], Math.max(b.lo[i], x[i])); return x; };
   let R = evalAll(s, xs), cost = costOf(R), lam = 1e-3;
+  if (!finite(R)) throw new Error("当てはめの初期値に計算できない値（NaN）が含まれています");
   for (let it = 0; it < maxIt; it++) {
     const N = new Float64Array(nTot * nTot), g = new Float64Array(nTot);
     // 共通の変数のヤコビアン（全ブロック）
@@ -267,7 +269,7 @@ export function lm({ nS, s0, blocks, fs = 3, maxIt = 100 }) {
       if (!d) { lam *= 10; continue; }
       const s2 = Float64Array.from(s); for (let j = 0; j < nS; j++) s2[j] += d[j];
       const xs2 = blocks.map((b, k) => { const x = Float64Array.from(xs[k]); for (let j = 0; j < b.n; j++) x[j] += d[offs[k] + j]; return clamp(b, x); });
-      const R2 = evalAll(s2, xs2), c2 = costOf(R2);
+      const R2 = evalAll(s2, xs2), c2 = finite(R2) ? costOf(R2) : Infinity;
       if (c2 < cost) {
         const rel = (cost - c2) / cost;
         s = s2; xs = xs2; R = R2; cost = c2; lam = Math.max(lam / 3, 1e-9); improved = true;
@@ -302,6 +304,11 @@ export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
   for (const c of caps) {
     const X = triangulate(c, f);
     const r = initFromPoints(X, c.dorsal, hand);
+    if (![...r.pose, ...r.ang].every(Number.isFinite)) throw new Error(`${c.name}：初期値を計算できませんでした`);
+    // 三角測量の点そのものの再投影誤差（骨格を当てはめる前の、データ自体のずれ）
+    const tri = []; c.frames0 = c.Rs.map((_, i) => i);
+    c.Rs.forEach((Rm, i) => X.forEach((Xj, j) => { if (!(c.w[i][j] > 0)) return; const q = add(mv(Rm, Xj), c.ts[i]); tri.push(Math.hypot(q[0] / q[2] - c.obs[i][j][0], q[1] / q[2] - c.obs[i][j][1]) * f); }));
+    c.tri_err_px = median(tri);
     Ps.push(r.P); init.push([...r.pose, ...r.ang]);
     c.frames = evenly(c.Rs.length, maxFrames);
   }
@@ -347,10 +354,19 @@ function medfilt(rows, k = 3) {
 }
 
 // caps：撮影の名前 → {Rs（行優先 9 要素）, ts, obs（正規化座標 F×21×2）, w（F×21）, frames_total, board_seen}
+// 計算できない値（NaN・無限大）を含むコマを除く
+function sanitize(q) {
+  const ok = (i) => q.Rs[i].every(Number.isFinite) && q.ts[i].every(Number.isFinite) && q.obs[i].every((o) => Number.isFinite(o[0]) && Number.isFinite(o[1]));
+  const keep = q.Rs.map((_, i) => i).filter(ok);
+  return { ...q, Rs: keep.map((i) => q.Rs[i]), ts: keep.map((i) => q.ts[i]), obs: keep.map((i) => q.obs[i]), w: keep.map((i) => q.w[i]), dropped_nan: q.Rs.length - keep.length };
+}
+
 export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
   const f = cam.K[0];
+  caps = Object.fromEntries(Object.entries(caps).map(([k, q]) => [k, sanitize(q)]));
+  dyn = Object.fromEntries(Object.entries(dyn).map(([k, q]) => [k, sanitize(q)]));
   const names = STATIC.filter((s) => caps[s]);
-  const list = names.map((s) => Object.assign(caps[s], { dorsal: s === "s2p" ? [0, 0, 1] : UP }));
+  const list = names.map((s) => Object.assign(caps[s], { name: s, dorsal: s === "s2p" ? [0, 0, 1] : UP }));
   for (const s of names) if (caps[s].Rs.length < 8) throw new Error(`${s}：使えるコマが足りません（${caps[s].Rs.length} コマ）`);
   const st = fitStatic(list, hand, f, { onProgress });
   const A = Object.fromEntries(names.map((s, k) => [s, st.angs[k]]));
@@ -394,7 +410,7 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     parameters: { hand, frame: "掌座標系（原点は手首の点、x 指先、y 人差し指→小指、z 手の甲。mm）", fingers, thumb, finger_thickness_mm: null, palm_heel_mm: null },
     quality: {
       camera: { f_px: r1(f), calib_rms_px: cam.rms != null ? Math.round(cam.rms * 1000) / 1000 : null, calib_frames: cam.frames ?? null },
-      static: Object.fromEntries(names.map((s, k) => [s, { frames_total: caps[s].frames_total, frames_used: caps[s].Rs.length, board_seen: Math.round(caps[s].board_seen * 1000) / 1000, fit_err_px: Math.round(st.errs[k] * 100) / 100 }])),
+      static: Object.fromEntries(names.map((s, k) => [s, { frames_total: caps[s].frames_total, frames_used: caps[s].Rs.length, board_seen: Math.round(caps[s].board_seen * 1000) / 1000, triangulation_err_px: Math.round(caps[s].tri_err_px * 100) / 100, fit_err_px: Math.round(st.errs[k] * 100) / 100 }])),
       dynamic: dynQ,
       rest_repeatability_max_deg: restDiff == null ? null : r1(restDiff),
     },

@@ -9,7 +9,7 @@ const MAX_SIDE = 1280;
 const STEPS = [
   { id: "s1a", name: "1a 骨格：指を伸ばす", fps: 8, ins: "掌を下にして紙の中央に手を置き、指を軽くそろえて伸ばす。手は動かさず、スマホを 30〜40 cm 離して手の周りを左から右へ半周させる（約20秒）。高さを上げ下げしながら回る。" },
   { id: "s1b", name: "1b 骨格：指で山を作る", fps: 8, ins: "掌と指の付け根は紙につけたまま、指を曲げて指先も紙につける。1a と同じように半周させる。" },
-  { id: "s2a", name: "2a 構え（1回目）", fps: 8, ins: "掌の付け根をペットボトルの上に載せ、力を抜いて指を紙の上に垂らす。半周させる。" },
+  { id: "s2a", name: "2a 構え（1回目）", fps: 8, ins: "掌の付け根を牛乳パック（または掌の置き場）の上に載せ、力を抜いて中指の先を紙に軽く触れさせる（ほかの指は浮いていてよい）。半周させる。" },
   { id: "s2b", name: "2b 構え（2回目）", fps: 8, ins: "一度手を離し、もう一度 2a と同じように置いて、半周させる。" },
   { id: "s2p", name: "2p 掌側", fps: 8, ins: "掌を上に向け、手の甲を紙の中央に置く。前腕と手をまっすぐにして、半周させる。" },
   { id: "s3s", name: "3s 動き：横から", fps: 10, ins: "2a の置き方のまま、スマホを手の横の低い位置（見下ろす角度 20〜30°）に構える。紙の図柄が画面に入っていること。握る → 開く → 鉤爪 → テーブル → 指の開閉 → 親指で円、を各2〜3回ゆっくり。いちばん曲げた・伸ばしたところで少し止まる。" },
@@ -57,7 +57,7 @@ async function loadMP(modelBuffer) {
   const base = modelBuffer ? { modelAssetBuffer: modelBuffer } : { modelAssetPath: MODEL_URL };
   for (const delegate of ["GPU", "CPU"]) {
     try {
-      landmarker = await vision.HandLandmarker.createFromOptions(fileset, { baseOptions: { ...base, delegate }, runningMode: "VIDEO", numHands: 1 });
+      landmarker = await vision.HandLandmarker.createFromOptions(fileset, { baseOptions: { ...base, delegate }, runningMode: "IMAGE", numHands: 1 });
       status("st-mp", `手の検出：準備完了（${delegate}）`, true);
       $("model-pick").hidden = true;
       return;
@@ -104,7 +104,7 @@ async function extract(file, fps, onProg) {
     const b = detectBoard(mat);
     mat.delete();
     let hand = null;
-    const r = landmarker.detectForVideo(cvs, (mpTs += 100));
+    const r = landmarker.detect(cvs);  // コマごとに独立に検出（VIDEO モードの前後のコマでのならしを使わない）
     if (r.landmarks && r.landmarks.length) {
       const hs = r.handedness || r.handednesses;
       hand = [r.landmarks[0].map((p) => [p.x * w, p.y * h]), hs && hs[0] && hs[0][0] ? hs[0][0].score : 1];
@@ -160,9 +160,11 @@ function sequence(raw, cam) {
   for (const fr of raw.frames) {
     if (!fr.board || !fr.hand) continue;
     const p = pose(fr.board, cam);
-    if (!p || p.err > 3) continue;
+    if (!p || !(p.err <= 3) || !p.R.every(Number.isFinite) || !p.t.every(Number.isFinite)) continue;
+    const ob = fr.hand[0].map(([u, v]) => core.undistort(u, v, cam.K, cam.dist));
+    if (!ob.every((o) => Number.isFinite(o[0]) && Number.isFinite(o[1]))) continue;
     q.Rs.push(p.R); q.ts.push(p.t);
-    q.obs.push(fr.hand[0].map(([u, v]) => core.undistort(u, v, cam.K, cam.dist)));
+    q.obs.push(ob);
     q.w.push(Array(21).fill(fr.hand[1] >= 0.5 ? 1 : 0));
   }
   return q;
