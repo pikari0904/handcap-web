@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.4.0-web";
+export const ALGO_VERSION = "0.7.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -90,12 +90,17 @@ export function toWorld(s, pose, a, hand) {
   return fk(s, a).map((p) => add(mv(R, [p[0], my * p[1], p[2]]), t));
 }
 
-function palmBasis(X, dorsal) {
+function palmBasis(X, dorsal, force = false) {
   const W = X[0], I = X[5], Lm = X[17];
-  const y = unit(sub(Lm, I));
-  let n = cross(sub(I, W), sub(Lm, W));
-  n = unit(sub(n, scl(y, dot(n, y))));
-  if (dot(n, dorsal) < 0) n = scl(n, -1);
+  let y = unit(sub(Lm, I)), n;
+  if (force) { // 手の甲の向きが撮影の手順から分かっている（1a・1b・2p）
+    n = unit(dorsal);
+    y = unit(sub(y, scl(n, dot(y, n))));
+  } else {
+    n = cross(sub(I, W), sub(Lm, W));
+    n = unit(sub(n, scl(y, dot(n, y))));
+    if (dot(n, dorsal) < 0) n = scl(n, -1);
+  }
   const c = [5, 9, 13, 17].reduce((acc, i) => add(acc, scl(X[i], 0.25)), [0, 0, 0]);
   let f = sub(c, W);
   f = unit(sub(sub(f, scl(y, dot(f, y))), scl(n, dot(f, n))));
@@ -117,8 +122,8 @@ function anglesFromPoints(P) {
   ang.splice(16, 4, Math.atan2(d0[1], d0[0]), Math.asin(Math.min(1, Math.max(-1, -d0[2]))), bend(d[0], d[1]), bend(d[1], d[2]));
   return ang;
 }
-function initFromPoints(X, dorsal, hand) {
-  const [bx, by, bz] = palmBasis(X, dorsal);
+function initFromPoints(X, dorsal, hand, force = false) {
+  const [bx, by, bz] = palmBasis(X, dorsal, force);
   const P = X.map((p) => { const v = sub(p, X[0]); return [dot(v, bx), dot(v, by), dot(v, bz)]; });
   const my = mirrorY(hand);
   const R = [bx[0], my * by[0], bz[0], bx[1], my * by[1], bz[1], bx[2], my * by[2], bz[2]];
@@ -303,7 +308,7 @@ export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
   const Ps = [], init = [];
   for (const c of caps) {
     const X = triangulate(c, f);
-    const r = initFromPoints(X, c.dorsal, hand);
+    const r = initFromPoints(X, c.dorsal, hand, c.dorsalSigma <= 15 * D2R);
     if (![...r.pose, ...r.ang].every(Number.isFinite)) throw new Error(`${c.name}：初期値を計算できませんでした`);
     r.ang = r.ang.map((v, i) => Math.min(HI[i] - 1e-3, Math.max(LO[i] + 1e-3, v)));  // 関節の範囲に収める
     // 三角測量の点そのものの再投影誤差（骨格を当てはめる前の、データ自体のずれ）
@@ -315,19 +320,33 @@ export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
   }
   const s0 = sharedFromPoints(Ps);
   const lo = [...Array(6).fill(-Infinity), ...LO], hi = [...Array(6).fill(Infinity), ...HI];
-  const blocks = caps.map((c, k) => ({ n: N_LOCAL, x0: init[k], lo, hi, res: (s, x) => resCapture(toWorld(s, x.slice(0, 6), x.slice(6), hand), c, f, c.frames) }));
+  const PRIOR_W = 20;  // 事前の条件 1σ を、手の点の誤差の何 px 分とみなすか
+  const blocks = caps.map((c, k) => ({
+    n: N_LOCAL, x0: init[k], lo, hi,
+    res: (s, x) => {
+      const r = resCapture(toWorld(s, x.slice(0, 6), x.slice(6), hand), c, f, c.frames);
+      const extra = [];
+      if (c.dorsalSigma) { // 手の甲の向き（掌座標系の z 軸 ＝ 回転行列の 3 列目）
+        const R = rotvecToR(x.slice(0, 3)), z = [R[2], R[5], R[8]];
+        for (let i = 0; i < 3; i++) extra.push((z[i] - c.dorsal[i]) / c.dorsalSigma * PRIOR_W);
+      }
+      if (c.flatSigma) for (let k2 = 0; k2 < 4; k2++) for (let j = 1; j < 4; j++) extra.push(x[6 + 4 * k2 + j] / c.flatSigma * PRIOR_W / 2);
+      if (!extra.length) return r;
+      const out = new Float64Array(r.length + extra.length); out.set(r); out.set(extra, r.length); return out;
+    },
+  }));
   onProgress && onProgress("骨格を当てはめています");
   const r = lm({ nS: N_SHARED, s0, blocks, fs: 3, maxIt: 60 });
-  const errs = caps.map((c, k) => robustErr(r.R[k], c.frames.flatMap((i) => c.w[i])));
+  const errs = caps.map((c, k) => robustErr(r.R[k].subarray(0, c.frames.length * 42), c.frames.flatMap((i) => c.w[i])));
   return { shared: Array.from(r.s), poses: r.xs.map((x) => Array.from(x.slice(0, 6))), angs: r.xs.map((x) => Array.from(x.slice(6))), errs };
 }
 
 const LO = [...Array(4).fill([-35, -60, -20, -30]).flat(), -180, -90, -60, -60].map((v) => v * D2R);
 const HI = [...Array(4).fill([35, 120, 130, 100]).flat(), 180, 90, 100, 110].map((v) => v * D2R);
 
-export function fitDynamic(seq, shared, hand, f, pose0, ang0) {
+export function fitDynamic(seq, shared, hand, f, pose0, ang0, { sigR = 12, sigT = 15, poses } = {}) {
   const F = seq.Rs.length, angs = [], errs = [];
-  const sr = 12 * D2R, st = 15;
+  const sr = sigR * D2R, st = sigT;
   let x = [...pose0, ...ang0.map((v, i) => Math.min(HI[i] - 1e-3, Math.max(LO[i] + 1e-3, v)))];
   const lo = [...Array(6).fill(-Infinity), ...LO], hi = [...Array(6).fill(Infinity), ...HI];
   for (let i = 0; i < F; i++) {
@@ -342,16 +361,23 @@ export function fitDynamic(seq, shared, hand, f, pose0, ang0) {
     const r = lm({ nS: 0, s0: [], blocks: [{ n: N_LOCAL, x0: x, res, lo, hi }], fs: 3, maxIt: 40 });
     x = Array.from(r.xs[0]);
     angs.push(x.slice(6));
+    if (poses) poses.push(x.slice(0, 6));
     errs.push(robustErr(r.R[0].subarray(0, 42), seq.w[i]));
   }
   return { angs, errs };
 }
 
 // ---------- 全体 ----------
-function warnings(names, caps, st, restDiff, rest) {
+const STEP_LABEL = { s1a: "1a", s1b: "1b", s2a: "2a", s2b: "2b", s2p: "2p", s3s: "3s", s3o: "3o" };
+function warnings(names, caps, st, restDiff, rest, orient) {
   const w = [];
+  for (const [s, o] of Object.entries(orient)) {
+    if (o.flipped) w.push(`${STEP_LABEL[s]}：手の向きが手順と逆のようです（${s === "s2p" ? "手の甲が上" : "掌が上"}）。この向きとして計算しましたが、手順どおりに撮り直すと確実です`);
+    if (o.mirrored) w.push(`${STEP_LABEL[s]}：手の左右を取り違えたコマを ${o.mirrored} 個除いた`);
+  }
+  names.forEach((s) => { if (caps[s].outlier_dropped) w.push(`${STEP_LABEL[s]}：ほかと大きく食い違うコマを ${caps[s].outlier_dropped} 個除いた`); });
   names.forEach((s, k) => {
-    if (caps[s].tri_err_px > 10) w.push(`${s}：撮影データのずれが大きい（三角測量の誤差 ${caps[s].tri_err_px.toFixed(1)} px。目安は 5 px 以下）。手を動かさずに撮り直す`);
+    if (caps[s].tri_err_px > 10) w.push(`${STEP_LABEL[s]}：撮影データのずれが大きい（三角測量の誤差 ${caps[s].tri_err_px.toFixed(1)} px。目安は 5 px 以下）。手を動かさずに撮り直す`);
     if (caps[s].dropped_nan) w.push(`${s}：計算できないコマを ${caps[s].dropped_nan} 個除いた`);
   });
   if (restDiff != null && restDiff > 15) w.push(`構えの2回（2a・2b）の角度の差が ${restDiff.toFixed(0)}° と大きい。どちらかの撮影データがずれている`);
@@ -368,6 +394,34 @@ function medfilt(rows, k = 3) {
 }
 
 // caps：撮影の名前 → {Rs（行優先 9 要素）, ts, obs（正規化座標 F×21×2）, w（F×21）, frames_total, board_seen}
+// ---------- 手の左右の取り違えの検出 ----------
+// 画像（正規化座標、y は下向き）で、手首→人差し指の付け根 と 手首→小指の付け根 の外積の符号。
+// 右手を手の甲側から見ると +、掌側から見ると −（左手は逆）。カメラは常に手より上から見ている。
+const chir = (ob) => Math.sign((ob[5][0] - ob[0][0]) * (ob[17][1] - ob[0][1]) - (ob[5][1] - ob[0][1]) * (ob[17][0] - ob[0][0]));
+function keepFrames(q, keep) {
+  return { ...q, Rs: keep.map((i) => q.Rs[i]), ts: keep.map((i) => q.ts[i]), obs: keep.map((i) => q.obs[i]), w: keep.map((i) => q.w[i]) };
+}
+// 手順で決まる手の甲の向き（dorsalUp）から、正しい並び順を決め、合わないコマを除く。
+// 大半のコマが合わないときは、手順と逆向きで撮られたとみなす。
+function filterMirrored(q, dorsalUp, hand) {
+  const handSign = hand === "right" ? 1 : -1;
+  const sg = q.obs.map(chir);
+  let expect = (dorsalUp ? 1 : -1) * handSign;
+  const match = sg.filter((v) => v === expect).length;
+  let flipped = false;
+  if (match < 0.4 * sg.length) { expect = -expect; flipped = true; }
+  const keep = sg.map((v, i) => (v === expect ? i : -1)).filter((i) => i >= 0);
+  return { q: { ...keepFrames(q, keep), mirrored_dropped: sg.length - keep.length, orientation_flipped: flipped }, dorsalUp: flipped ? !dorsalUp : dorsalUp };
+}
+// 三角測量の後、ほかのコマと大きく食い違うコマを除く
+function pruneFrames(q, f) {
+  const X = triangulate(q, f);
+  const fe = q.Rs.map((R, i) => median(X.map((Xj, j) => { const c = add(mv(R, Xj), q.ts[i]); return Math.hypot(c[0] / c[2] - q.obs[i][j][0], c[1] / c[2] - q.obs[i][j][1]) * f; })));
+  const thr = Math.max(15, 2.5 * median(fe));
+  const keep = fe.map((e, i) => (e <= thr ? i : -1)).filter((i) => i >= 0);
+  return { ...keepFrames(q, keep), outlier_dropped: q.Rs.length - keep.length, tri_err_before_prune: median(fe) };
+}
+
 // 計算できない値（NaN・無限大）を含むコマを除く
 function sanitize(q) {
   const ok = (i) => q.Rs[i].every(Number.isFinite) && q.ts[i].every(Number.isFinite) && q.obs[i].every((o) => Number.isFinite(o[0]) && Number.isFinite(o[1]));
@@ -380,7 +434,19 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
   caps = Object.fromEntries(Object.entries(caps).map(([k, q]) => [k, sanitize(q)]));
   dyn = Object.fromEntries(Object.entries(dyn).map(([k, q]) => [k, sanitize(q)]));
   const names = STATIC.filter((s) => caps[s]);
-  const list = names.map((s) => Object.assign(caps[s], { name: s, dorsal: s === "s2p" ? [0, 0, 1] : UP }));
+  // 撮影の手順から分かっていること：1a・1b は掌を紙に平らに置く（手の甲が真上）、2p は手の甲を紙に置く（真下）、
+  // 2a・2b は掌の付け根を台に載せてほぼ水平。1a は指をまっすぐ伸ばす。
+  const PRIOR = { s1a: [true, 10, 20], s1b: [true, 10, 0], s2a: [true, 25, 0], s2b: [true, 25, 0], s2p: [false, 10, 0] };  // [手の甲が上か, σ(°), 指まっすぐ σ(°)]
+  const orient = {};
+  for (const s of names) {
+    const r = filterMirrored(caps[s], PRIOR[s][0], hand);
+    orient[s] = { flipped: r.q.orientation_flipped, mirrored: r.q.mirrored_dropped };
+    caps[s] = pruneFrames(Object.assign(r.q, { name: s }), f);
+    caps[s].dorsalUp = r.dorsalUp;
+  }
+  for (const s of names) if (caps[s].Rs.length < 8) throw new Error(`${s}：取り違えや食い違いを除くと、使えるコマが足りません（${caps[s].Rs.length} コマ）。撮り直してください`);
+  const list = names.map((s) => Object.assign(caps[s], { name: s, dorsal: caps[s].dorsalUp ? UP : [0, 0, 1], dorsalSigma: PRIOR[s][1] * D2R,
+    flatSigma: caps[s].dorsalUp === PRIOR[s][0] ? PRIOR[s][2] * D2R : 0 }));
   for (const s of names) if (caps[s].Rs.length < 8) throw new Error(`${s}：使えるコマが足りません（${caps[s].Rs.length} コマ）`);
   const st = fitStatic(list, hand, f, { onProgress });
   const A = Object.fromEntries(names.map((s, k) => [s, st.angs[k]]));
@@ -394,7 +460,15 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
   for (const s of DYNAMIC) {
     if (!dyn[s]) continue;
     onProgress && onProgress(`${s}：コマごとに関節角を当てはめています`);
-    const r = fitDynamic(dyn[s], st.shared, hand, f, pose0, rest);
+    const fm = filterMirrored(dyn[s], true, hand);
+    dyn[s] = Object.assign(fm.q, { frames_total: dyn[s].frames_total, board_seen: dyn[s].board_seen });
+    orient[s] = { flipped: fm.q.orientation_flipped, mirrored: fm.q.mirrored_dropped };
+    // 動きの撮影は台座の上で行うので、掌の位置は構え（紙の上）と違う。最初のコマを緩い条件で当てはめて求め直す
+    const head = keepFrames(dyn[s], evenly(Math.min(dyn[s].Rs.length, 40), Math.min(dyn[s].Rs.length, 12)));
+    const ps = [];
+    fitDynamic(head, st.shared, hand, f, pose0, rest, { sigR: 60, sigT: 200, poses: ps });
+    const pose0d = ps.length ? pose0.map((_, i) => median(ps.map((q) => q[i]))) : pose0;
+    const r = fitDynamic(dyn[s], st.shared, hand, f, pose0d, rest);
     const good = r.angs.filter(Boolean);
     if (good.length) dynA.push(medfilt(good));
     const e = r.errs.filter(Number.isFinite);
@@ -423,9 +497,10 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     app: "handcap-web", algorithm_version: ALGO_VERSION, sheet: SHEET,
     parameters: { hand, frame: "掌座標系（原点は手首の点、x 指先、y 人差し指→小指、z 手の甲。mm）", fingers, thumb, finger_thickness_mm: null, palm_heel_mm: null },
     quality: {
-      warnings: warnings(names, caps, st, restDiff, rest),
+      warnings: warnings(names, caps, st, restDiff, rest, orient),
+      orientation: orient,
       camera: { f_px: r1(f), calib_rms_px: cam.rms != null ? Math.round(cam.rms * 1000) / 1000 : null, calib_frames: cam.frames ?? null },
-      static: Object.fromEntries(names.map((s, k) => [s, { frames_total: caps[s].frames_total, frames_used: caps[s].Rs.length, board_seen: Math.round(caps[s].board_seen * 1000) / 1000, triangulation_err_px: Math.round(caps[s].tri_err_px * 100) / 100, fit_err_px: Math.round(st.errs[k] * 100) / 100 }])),
+      static: Object.fromEntries(names.map((s, k) => [s, { frames_total: caps[s].frames_total, frames_used: caps[s].Rs.length, mirrored_dropped: orient[s].mirrored, outlier_dropped: caps[s].outlier_dropped, board_seen: Math.round(caps[s].board_seen * 1000) / 1000, triangulation_err_px: Math.round(caps[s].tri_err_px * 100) / 100, fit_err_px: Math.round(st.errs[k] * 100) / 100 }])),
       dynamic: dynQ,
       rest_repeatability_max_deg: restDiff == null ? null : r1(restDiff),
     },
