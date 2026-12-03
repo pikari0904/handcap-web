@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.3.0-web";
+export const ALGO_VERSION = "0.4.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -305,6 +305,7 @@ export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
     const X = triangulate(c, f);
     const r = initFromPoints(X, c.dorsal, hand);
     if (![...r.pose, ...r.ang].every(Number.isFinite)) throw new Error(`${c.name}：初期値を計算できませんでした`);
+    r.ang = r.ang.map((v, i) => Math.min(HI[i] - 1e-3, Math.max(LO[i] + 1e-3, v)));  // 関節の範囲に収める
     // 三角測量の点そのものの再投影誤差（骨格を当てはめる前の、データ自体のずれ）
     const tri = []; c.frames0 = c.Rs.map((_, i) => i);
     c.Rs.forEach((Rm, i) => X.forEach((Xj, j) => { if (!(c.w[i][j] > 0)) return; const q = add(mv(Rm, Xj), c.ts[i]); tri.push(Math.hypot(q[0] / q[2] - c.obs[i][j][0], q[1] / q[2] - c.obs[i][j][1]) * f); }));
@@ -313,7 +314,8 @@ export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
     c.frames = evenly(c.Rs.length, maxFrames);
   }
   const s0 = sharedFromPoints(Ps);
-  const blocks = caps.map((c, k) => ({ n: N_LOCAL, x0: init[k], res: (s, x) => resCapture(toWorld(s, x.slice(0, 6), x.slice(6), hand), c, f, c.frames) }));
+  const lo = [...Array(6).fill(-Infinity), ...LO], hi = [...Array(6).fill(Infinity), ...HI];
+  const blocks = caps.map((c, k) => ({ n: N_LOCAL, x0: init[k], lo, hi, res: (s, x) => resCapture(toWorld(s, x.slice(0, 6), x.slice(6), hand), c, f, c.frames) }));
   onProgress && onProgress("骨格を当てはめています");
   const r = lm({ nS: N_SHARED, s0, blocks, fs: 3, maxIt: 60 });
   const errs = caps.map((c, k) => robustErr(r.R[k], c.frames.flatMap((i) => c.w[i])));
@@ -346,6 +348,18 @@ export function fitDynamic(seq, shared, hand, f, pose0, ang0) {
 }
 
 // ---------- 全体 ----------
+function warnings(names, caps, st, restDiff, rest) {
+  const w = [];
+  names.forEach((s, k) => {
+    if (caps[s].tri_err_px > 10) w.push(`${s}：撮影データのずれが大きい（三角測量の誤差 ${caps[s].tri_err_px.toFixed(1)} px。目安は 5 px 以下）。手を動かさずに撮り直す`);
+    if (caps[s].dropped_nan) w.push(`${s}：計算できないコマを ${caps[s].dropped_nan} 個除いた`);
+  });
+  if (restDiff != null && restDiff > 15) w.push(`構えの2回（2a・2b）の角度の差が ${restDiff.toFixed(0)}° と大きい。どちらかの撮影データがずれている`);
+  const atBound = [];
+  rest.forEach((v, i) => { if (Math.abs(v - LO[i]) < 0.02 || Math.abs(v - HI[i]) < 0.02) atBound.push(i); });
+  if (atBound.length) w.push(`脱力姿勢の ${atBound.length} 個の角度が関節の範囲の端に張り付いている（当てはめがうまくいっていない）`);
+  return w;
+}
 const deg = (a) => a.map((v) => Math.round(v * R2D * 10) / 10);
 const r1 = (v) => Math.round(v * 10) / 10;
 function medfilt(rows, k = 3) {
@@ -387,7 +401,7 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     dynQ[s] = { frames_total: dyn[s].frames_total, frames_used: dyn[s].Rs.length, board_seen: r1(dyn[s].board_seen * 1000) / 1000, fit_err_px: e.length ? Math.round(median(e) * 100) / 100 : null };
   }
   const { mcp, L, cmc, LT } = unpackShared(st.shared);
-  const all = [...dynA.flat(), ...names.map((s) => A[s])];
+  const all = dynA.length ? dynA.flat() : names.map((s) => A[s]);  // 可動域は範囲の制限がある動きの撮影から
   const lo = all[0].map((_, i) => Math.min(...all.map((a) => a[i]))), hi = all[0].map((_, i) => Math.max(...all.map((a) => a[i])));
   const fingers = {};
   FINGERS.forEach((fn, k) => {
@@ -409,6 +423,7 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     app: "handcap-web", algorithm_version: ALGO_VERSION, sheet: SHEET,
     parameters: { hand, frame: "掌座標系（原点は手首の点、x 指先、y 人差し指→小指、z 手の甲。mm）", fingers, thumb, finger_thickness_mm: null, palm_heel_mm: null },
     quality: {
+      warnings: warnings(names, caps, st, restDiff, rest),
       camera: { f_px: r1(f), calib_rms_px: cam.rms != null ? Math.round(cam.rms * 1000) / 1000 : null, calib_frames: cam.frames ?? null },
       static: Object.fromEntries(names.map((s, k) => [s, { frames_total: caps[s].frames_total, frames_used: caps[s].Rs.length, board_seen: Math.round(caps[s].board_seen * 1000) / 1000, triangulation_err_px: Math.round(caps[s].tri_err_px * 100) / 100, fit_err_px: Math.round(st.errs[k] * 100) / 100 }])),
       dynamic: dynQ,

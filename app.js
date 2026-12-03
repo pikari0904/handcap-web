@@ -251,10 +251,11 @@ function renderResult() {
     const x = p.fingers[f], r = x.rest_deg, rom = x.rom_deg;
     return `<tr><td>${{ index: "人差し指", middle: "中指", ring: "薬指", little: "小指" }[f]}</td><td>${x.segment_lengths_mm.join(" / ")}</td><td>${r.mcp} / ${r.pip} / ${r.dip}</td><td>${rom ? `${rom.mcp[0]}〜${rom.mcp[1]}` : "—"}</td></tr>`;
   }).join("");
-  const st = Object.entries(q.static).map(([k, v]) => `${k} ${v.fit_err_px} px`).join("、");
+  const st = Object.entries(q.static).map(([k, v]) => `${k} ${v.triangulation_err_px}／${v.fit_err_px} px`).join("、");
   el.innerHTML = `<h2>${S.hand === "right" ? "右手" : "左手"}の結果</h2>
     <div class="scroll"><table><thead><tr><th>指</th><th>節の長さ mm</th><th>脱力 MCP/PIP/DIP °</th><th>MCP 可動域 °</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <p class="note">当てはめの誤差：${esc(st)}。3〜5 px を大きく超える撮影は、手が動いたか検出がずれています。構えの2回の差：${q.rest_repeatability_max_deg ?? "—"}°。カメラの校正 ${q.camera.calib_rms_px} px。</p>
+    ${q.warnings && q.warnings.length ? `<div class="warn"><b>確認が必要な点</b><ul>${q.warnings.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+    <p class="note">三角測量／当てはめの誤差：${esc(st)}。5 px を大きく超える撮影は、手が動いたか検出がずれています。構えの2回の差：${q.rest_repeatability_max_deg ?? "—"}°。カメラの校正 ${q.camera.calib_rms_px} px。</p>
     <div class="row"><button class="btn" id="share">結果を送る・保存する</button><button class="btn sec" id="copy">結果をコピー</button></div>
     <div class="row"><button class="btn sec" id="share-raw">途中のデータも保存する</button></div>`;
 }
