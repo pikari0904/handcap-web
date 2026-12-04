@@ -78,10 +78,10 @@ a{color:var(--acc)}
   <div id="steps"></div>
   <div id="result" hidden></div>
   <div class="row"><button class="btn sec" id="save-raw">途中のデータを保存する</button><button class="btn sec" id="clear">この手の撮影を消す</button></div>
-  <p class="note">handcap web v0.8。撮影の結果はこのブラウザに保存されます（ほかの端末には残りません）。</p>
+  <p class="note">handcap web v0.9。撮影の結果はこのブラウザに保存されます（ほかの端末には残りません）。</p>
 </main>
 <div class="foot"><div class="in">
-  <button class="btn" id="compute" disabled style="width:100%">計算する</button>
+  <div class="row" style="margin-top:0"><button class="btn" id="compute" disabled>計算する</button><button class="btn sec" id="cancel" hidden>中止</button></div>
   <p class="msg" id="msg">1a〜2p の撮影が済むと計算できます（3s・3o は可動域に必要）。</p>
 </div></div>
 <script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.11.0-release.1/dist/opencv.js"></script>

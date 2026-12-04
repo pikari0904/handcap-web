@@ -180,9 +180,11 @@ function pose(board, cam) {
   } finally { [o, p, K, D, rv, tv].forEach((m) => m.delete()); }
 }
 
-function sequence(raw, cam) {
+async function sequence(raw, cam, label) {
   const q = { Rs: [], ts: [], obs: [], w: [], frames_total: raw.frames.length, board_seen: raw.frames.filter((f) => f.board).length / Math.max(1, raw.frames.length) };
+  let k = 0;
   for (const fr of raw.frames) {
+    if (++k % 15 === 0) { msg(`${label}：カメラの位置 ${k} / ${raw.frames.length} コマ…`); await tick(); }
     if (!fr.board || !fr.hand) continue;
     const p = pose(fr.board, cam);
     if (!p || !(p.err <= 3) || !p.R.every(Number.isFinite) || !p.t.every(Number.isFinite)) continue;
@@ -209,13 +211,13 @@ async function compute() {
     const cam = calibrate(core.STATIC.map((s) => d[s]));
     stage = "各コマのカメラの位置"; msg("各コマのカメラの位置を求めています…"); await tick();
     const caps = {}, dyn = {};
-    for (const s of core.STATIC) { stage = `${s} のカメラの位置`; caps[s] = sequence(d[s], cam); }
-    for (const s of core.DYNAMIC.filter((s) => d[s])) { stage = `${s} のカメラの位置`; dyn[s] = sequence(d[s], cam); }
+    for (const s of core.STATIC) { stage = `${s} のカメラの位置`; caps[s] = await sequence(d[s], cam, s); }
+    for (const s of core.DYNAMIC.filter((s) => d[s])) { stage = `${s} のカメラの位置`; dyn[s] = await sequence(d[s], cam, s); }
     await tick();
     stage = "骨格の当てはめ";
-    const res = core.solveFromSequences(hand, caps, dyn, cam, { onProgress: (m) => { stage = m; msg(m + "…"); } });
+    const res = await solveInWorker(hand, caps, dyn, cam, (m) => { stage = m; });
     S.result[hand] = res;
-    msg("計算が終わりました");
+    msg(`計算が終わりました${res.quality.compute_seconds != null ? `（当てはめ ${res.quality.compute_seconds} 秒）` : ""}`);
     renderResult();
   } catch (e) {
     msg(`計算できませんでした（${stage}の段階）：${errText(e)}。「途中のデータを保存する」で保存したファイルを送ってください`, true);
@@ -224,6 +226,34 @@ async function compute() {
   finally { btn.disabled = false; }
 }
 const tick = () => new Promise((r) => setTimeout(r, 30));
+
+// 骨格の当てはめを Web Worker で行う。使えないブラウザでは画面と同じ流れで行う（その間は画面が止まる）
+let worker = null;
+function solveInWorker(hand, caps, dyn, cam, onStage) {
+  const t0 = Date.now();
+  let w;
+  try { w = new Worker(new URL("./worker.js", import.meta.url), { type: "module" }); }
+  catch (_) {
+    msg("骨格を当てはめています（このブラウザでは計算中に画面が止まります）…");
+    return tick().then(() => core.solveFromSequences(hand, caps, dyn, cam));
+  }
+  worker = w;
+  $("cancel").hidden = false;
+  const timer = setInterval(() => msg(`${lastStage}…（${Math.round((Date.now() - t0) / 1000)} 秒）`), 1000);
+  let lastStage = "骨格を当てはめています";
+  return new Promise((resolve, reject) => {
+    const end = () => { clearInterval(timer); w.terminate(); worker = null; $("cancel").hidden = true; };
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === "progress") { lastStage = m.msg; onStage(m.msg); }
+      if (m.type === "done") { end(); resolve(m.res); }
+      if (m.type === "error") { end(); console.error(m.stack); reject(new Error(m.msg)); }
+    };
+    w.onerror = (e) => { end(); reject(new Error("計算の処理を起動できませんでした：" + (e.message || "原因不明"))); };
+    w.postMessage({ hand, caps, dyn, cam });
+    $("cancel").onclick = () => { end(); reject(new Error("中止しました")); };
+  });
+}
 
 // ---------- 画面 ----------
 function msg(t, bad) { const m = $("msg"); m.textContent = t; m.className = bad ? "msg bad" : "msg"; }

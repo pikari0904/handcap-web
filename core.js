@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.7.0-web";
+export const ALGO_VERSION = "0.8.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -304,7 +304,7 @@ function resCapture(Xw, seq, f, frames) {
 const evenly = (n, k) => n <= k ? [...Array(n).keys()] : Array.from({ length: k }, (_, i) => Math.round(i * (n - 1) / (k - 1)));
 const robustErr = (r, w) => { const e = []; for (let i = 0; i < r.length / 2; i++) if (w[i] > 0) e.push(r[2 * i] ** 2 + r[2 * i + 1] ** 2); return Math.sqrt(median(e)); };
 
-export function fitStatic(caps, hand, f, { maxFrames = 60, onProgress } = {}) {
+export function fitStatic(caps, hand, f, { maxFrames = 40, onProgress } = {}) {
   const Ps = [], init = [];
   for (const c of caps) {
     const X = triangulate(c, f);
@@ -460,7 +460,9 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
   for (const s of DYNAMIC) {
     if (!dyn[s]) continue;
     onProgress && onProgress(`${s}：コマごとに関節角を当てはめています`);
-    const fm = filterMirrored(dyn[s], true, hand);
+    let dq = dyn[s];
+    if (dq.Rs.length > 150) dq = { ...keepFrames(dq, evenly(dq.Rs.length, 150)), frames_total: dq.frames_total, board_seen: dq.board_seen };  // 計算を軽くする
+    const fm = filterMirrored(dq, true, hand);
     dyn[s] = Object.assign(fm.q, { frames_total: dyn[s].frames_total, board_seen: dyn[s].board_seen });
     orient[s] = { flipped: fm.q.orientation_flipped, mirrored: fm.q.mirrored_dropped };
     // 動きの撮影は台座の上で行うので、掌の位置は構え（紙の上）と違う。最初のコマを緩い条件で当てはめて求め直す
