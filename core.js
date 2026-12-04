@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.8.0-web";
+export const ALGO_VERSION = "0.9.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -157,6 +157,89 @@ export function projectPx(X, R, t, K, dist) {
   const r2 = x * x + y * y, rad = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
   const xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x), yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
   return [K[0] * xd + K[2], K[4] * yd + K[5]];
+}
+
+// ---------- 紙（平面）からカメラの位置を求める（OpenCV の solvePnP の代わり） ----------
+// 繰り返しの回数に上限があるので、計算しにくいコマでも必ず終わる。
+function smallestEigvecN(M) { // 対称 n×n、ヤコビ法
+  const n = M.length, A = M.map((r) => r.slice()), V = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i === j ? 1 : 0)));
+  for (let sweep = 0; sweep < 50; sweep++) {
+    let off = 0;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] * A[p][q];
+    if (off < 1e-24) break;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) {
+      if (Math.abs(A[p][q]) < 1e-300) continue;
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < n; k++) { const a = A[k][p], b = A[k][q]; A[k][p] = c * a - s * b; A[k][q] = s * a + c * b; }
+      for (let k = 0; k < n; k++) { const a = A[p][k], b = A[q][k]; A[p][k] = c * a - s * b; A[q][k] = s * a + c * b; }
+      for (let k = 0; k < n; k++) { const a = V[k][p], b = V[k][q]; V[k][p] = c * a - s * b; V[k][q] = s * a + c * b; }
+    }
+  }
+  let m = 0; for (let i = 1; i < n; i++) if (A[i][i] < A[m][m]) m = i;
+  return V.map((r) => r[m]);
+}
+// obj：紙の座標 [X, Y, 0] の配列、img：画素の座標、cam：{K, dist}。返り値 {R, t, err(px)} か null
+// 角の並びの広がり（短い方向 / 長い方向、0 = 一直線）
+export function boardSpread(obj) {
+  const n = obj.length; if (n < 3) return 0;
+  const mx = obj.reduce((a, p) => a + p[0], 0) / n, my = obj.reduce((a, p) => a + p[1], 0) / n;
+  let sxx = 0, syy = 0, sxy = 0;
+  for (const p of obj) { sxx += (p[0] - mx) ** 2; syy += (p[1] - my) ** 2; sxy += (p[0] - mx) * (p[1] - my); }
+  const tr = sxx + syy, dt = Math.sqrt(Math.max(0, (sxx - syy) ** 2 + 4 * sxy * sxy));
+  return tr > 0 ? Math.sqrt(Math.max(0, (tr - dt) / 2) / ((tr + dt) / 2)) : 0;
+}
+export function planarPose(obj, img, cam) {
+  const n = obj.length;
+  if (n < 6) return null;
+  // 角の並びの広がり（一直線に近いと計算できない）
+  const mx = obj.reduce((a, p) => a + p[0], 0) / n, my = obj.reduce((a, p) => a + p[1], 0) / n;
+  let sxx = 0, syy = 0, sxy = 0;
+  for (const p of obj) { sxx += (p[0] - mx) ** 2; syy += (p[1] - my) ** 2; sxy += (p[0] - mx) * (p[1] - my); }
+  const tr = sxx + syy, dt = Math.sqrt(Math.max(0, (sxx - syy) ** 2 + 4 * sxy * sxy));
+  const l1 = (tr + dt) / 2, l2 = (tr - dt) / 2;
+  if (!(l2 > 0) || Math.sqrt(l2 / l1) < 0.2) return null;
+  const f = cam.K[0];
+  const nrm = img.map(([u, v]) => undistort(u, v, cam.K, cam.dist));
+  // 正規化（ハートレー）
+  const so = Math.SQRT2 / Math.sqrt(tr / n);
+  const ix = nrm.reduce((a, p) => a + p[0], 0) / n, iy = nrm.reduce((a, p) => a + p[1], 0) / n;
+  const si = Math.SQRT2 / (nrm.reduce((a, p) => a + Math.hypot(p[0] - ix, p[1] - iy), 0) / n || 1);
+  const M = Array.from({ length: 9 }, () => Array(9).fill(0));
+  for (let k = 0; k < n; k++) {
+    const X = (obj[k][0] - mx) * so, Y = (obj[k][1] - my) * so, x = (nrm[k][0] - ix) * si, y = (nrm[k][1] - iy) * si;
+    for (const r of [[-X, -Y, -1, 0, 0, 0, x * X, x * Y, x], [0, 0, 0, -X, -Y, -1, y * X, y * Y, y]])
+      for (let a = 0; a < 9; a++) for (let b = 0; b < 9; b++) M[a][b] += r[a] * r[b];
+  }
+  const h = smallestEigvecN(M);
+  // H = Ti⁻¹ · Hn · To
+  const Hn = [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], h[8]]];
+  const To = [[so, 0, -so * mx], [0, so, -so * my], [0, 0, 1]], Tii = [[1 / si, 0, ix], [0, 1 / si, iy], [0, 0, 1]];
+  const mul = (A, B) => A.map((r) => B[0].map((_, j) => r.reduce((a, v, k) => a + v * B[k][j], 0)));
+  const H = mul(mul(Tii, Hn), To);
+  const h1 = [H[0][0], H[1][0], H[2][0]], h2 = [H[0][1], H[1][1], H[2][1]], h3 = [H[0][2], H[1][2], H[2][2]];
+  let lam = 2 / (norm(h1) + norm(h2));
+  if (h3[2] * lam < 0) lam = -lam;
+  const r1 = unit(scl(h1, lam)), r2 = unit(sub(scl(h2, lam), scl(r1, dot(r1, scl(h2, lam))))), r3 = cross(r1, r2);
+  const R0 = [r1[0], r2[0], r3[0], r1[1], r2[1], r3[1], r1[2], r2[2], r3[2]];
+  const x0 = [...RtoRotvec(R0), ...scl(h3, lam)];
+  if (!x0.every(Number.isFinite)) return null;
+  const res = (_s, x) => {
+    const R = rotvecToR(x.slice(0, 3)), out = new Float64Array(2 * n);
+    for (let k = 0; k < n; k++) {
+      const c = add(mv(R, obj[k]), [x[3], x[4], x[5]]);
+      out[2 * k] = (c[0] / c[2] - nrm[k][0]) * f; out[2 * k + 1] = (c[1] / c[2] - nrm[k][1]) * f;
+    }
+    return out;
+  };
+  let r;
+  try { r = lm({ nS: 0, s0: [], blocks: [{ n: 6, x0, res }], fs: 1e6, maxIt: 30 }); } catch (_) { return null; }
+  const x = Array.from(r.xs[0]);
+  if (!x.every(Number.isFinite) || x[5] <= 0) return null;
+  const R = rotvecToR(x.slice(0, 3)), t = x.slice(3, 6);
+  let e = 0;
+  for (let k = 0; k < n; k++) { const q = projectPx(obj[k], R, t, cam.K, cam.dist); e += (q[0] - img[k][0]) ** 2 + (q[1] - img[k][1]) ** 2; }
+  return { R, t, err: Math.sqrt(e / n) };
 }
 
 // ---------- 三角測量 ----------

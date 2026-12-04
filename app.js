@@ -7,7 +7,7 @@ const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmark
 const MAX_SIDE = 1280;
 
 const STEPS = [
-  { id: "s1a", name: "1a 骨格：指を伸ばす", fps: 8, ins: "掌を下にして紙の中央に手を置き、指を軽くそろえて伸ばす。手は動かさず、スマホを 30〜40 cm 離して手の周りを左から右へ半周させる（約20秒）。高さを上げ下げしながら回る。" },
+  { id: "s1a", name: "1a 骨格：指を伸ばす", fps: 8, ins: "掌を下にして紙の中央に手を置き、指を軽くそろえて伸ばす。手は動かさず、スマホを 30〜40 cm 離し、指先の側を通るように手の周りを水平に半周させる（右手なら親指側→指先の前→小指側、約20秒）。手の真上は通らない。スマホは斜め上から見下ろす角度（真上から 30〜60°傾ける）を保ち、高さを少し上げ下げしながら回る。紙全体がいつも画面に入るように。" },
   { id: "s1b", name: "1b 骨格：指で山を作る", fps: 8, ins: "掌と指の付け根は紙につけたまま、指を曲げて指先も紙につける。1a と同じように半周させる。" },
   { id: "s2a", name: "2a 構え（1回目）", fps: 8, ins: "紙の中央に手を置き、力を抜く（手首と指先が紙に触れ、掌は自然に浮く）。手を動かさず、半周させる。" },
   { id: "s2b", name: "2b 構え（2回目）", fps: 8, ins: "一度手を離し、もう一度 2a と同じように置いて、半周させる。" },
@@ -131,7 +131,7 @@ function errText(e) {
 // ---------- 校正と姿勢 ----------
 function calibrate(raws) {
   const views = [];
-  for (const r of raws) for (const fr of r.frames) if (fr.board && fr.board[0].length >= 15) views.push(fr.board);
+  for (const r of raws) for (const fr of r.frames) if (fr.board && fr.board[0].length >= 15 && core.boardSpread(fr.board[0]) >= 0.3) views.push(fr.board);
   if (views.length < 6) throw new Error(`カメラの校正に使えるコマが足りません（${views.length} コマ）`);
   const pick = views.length > 40 ? Array.from({ length: 40 }, (_, i) => views[Math.round(i * (views.length - 1) / 39)]) : views;
   const [w, h] = raws[0].size;
@@ -166,18 +166,9 @@ function calibrate(raws) {
   return out;
 }
 
+// カメラの位置：OpenCV.js の solvePnP は角が一直線に並ぶコマなどで止まることがあるため、自前の計算を使う
 function pose(board, cam) {
-  const [obj, img] = board;
-  const o = cv.matFromArray(obj.length, 1, cv.CV_32FC3, obj.flat()), p = cv.matFromArray(img.length, 1, cv.CV_32FC2, img.flat());
-  const K = cv.matFromArray(3, 3, cv.CV_64F, cam.K), D = cv.matFromArray(1, 5, cv.CV_64F, cam.dist);
-  const rv = new cv.Mat(), tv = new cv.Mat();
-  try {
-    try { if (!cv.solvePnP(o, p, K, D, rv, tv, false, cv.SOLVEPNP_IPPE ?? 6)) return null; } catch (_) { return null; }
-    try { cv.solvePnPRefineLM(o, p, K, D, rv, tv, new cv.TermCriteria(3, 20, 1e-8)); } catch (_) { }
-    const R = core.rotvecToR(Array.from(rv.data64F)), t = Array.from(tv.data64F);
-    let e = 0; obj.forEach((X, i) => { const q = core.projectPx(X, R, t, cam.K, cam.dist); e += (q[0] - img[i][0]) ** 2 + (q[1] - img[i][1]) ** 2; });
-    return { R, t, err: Math.sqrt(e / obj.length) };
-  } finally { [o, p, K, D, rv, tv].forEach((m) => m.delete()); }
+  try { return core.planarPose(board[0], board[1], cam); } catch (_) { return null; }
 }
 
 async function sequence(raw, cam, label) {
