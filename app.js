@@ -116,6 +116,18 @@ async function extract(file, fps, onProg) {
   return { video: file.name, size: [w, h], frames };
 }
 
+// ---------- エラーの文言 ----------
+// OpenCV.js は内部のエラーを数値（エラー情報の場所）で投げるので、e.message が undefined になる
+function errText(e) {
+  if (e == null) return "原因不明のエラー";
+  if (typeof e === "number") {
+    try { const x = cv.exceptionFromPtr(e); return `OpenCV の内部エラー：${x.msg || x.err || e}`; } catch (_) { return `OpenCV の内部エラー（番号 ${e}）`; }
+  }
+  if (e instanceof Error) return e.message || e.name || String(e);
+  if (typeof e === "object" && (e.msg || e.message)) return e.msg || e.message;
+  return String(e);
+}
+
 // ---------- 校正と姿勢 ----------
 function calibrate(raws) {
   const views = [];
@@ -132,9 +144,22 @@ function calibrate(raws) {
   const K = cv.matFromArray(3, 3, cv.CV_64F, [fx, 0, w / 2, 0, fx, h / 2, 0, 0, 1]);
   const dist = cv.Mat.zeros(1, 5, cv.CV_64F);
   const rv = new cv.MatVector(), tv = new cv.MatVector(), s1 = new cv.Mat(), s2 = new cv.Mat(), pe = new cv.Mat();
-  const flags = 1 | 2 | 8 | 128; // 内部パラメータの初期値を使う、縦横比を固定、接線方向のゆがみ 0、k3 を固定
   const crit = new cv.TermCriteria(3, 60, 1e-7);
-  const rms = cv.calibrateCameraExtended(op, ip, new cv.Size(w, h), K, dist, rv, tv, s1, s2, pe, flags, crit);
+  // 内部パラメータの初期値を使う(1)、縦横比を固定(2)、接線方向のゆがみ 0(8)、k3 を固定(128)。失敗したら初期値を使わずにやり直す
+  let rms = null, lastErr = null;
+  for (const flags of [1 | 2 | 8 | 128, 2 | 8 | 128]) {
+    try {
+      if (flags !== (1 | 2 | 8 | 128)) { K.data64F.set([fx, 0, w / 2, 0, fx, h / 2, 0, 0, 1]); dist.data64F.fill(0); }
+      rms = cv.calibrateCameraExtended(op, ip, new cv.Size(w, h), K, dist, rv, tv, s1, s2, pe, flags, crit);
+      if (Number.isFinite(rms) && K.data64F.every(Number.isFinite)) break;
+      rms = null;
+    } catch (e) { lastErr = e; rms = null; }
+  }
+  if (rms == null) {
+    for (let i = 0; i < op.size(); i++) { op.get(i).delete(); ip.get(i).delete(); }
+    [op, ip, K, dist, rv, tv, s1, s2, pe].forEach((m) => m.delete());
+    throw new Error(`カメラの校正に失敗しました（${pick.length} コマ、${errText(lastErr)}）`);
+  }
   const out = { K: Array.from(K.data64F), dist: Array.from(dist.data64F), rms, frames: pick.length, size: [w, h] };
   for (let i = 0; i < op.size(); i++) { op.get(i).delete(); ip.get(i).delete(); }
   [op, ip, K, dist, rv, tv, s1, s2, pe].forEach((m) => m.delete());
@@ -147,7 +172,7 @@ function pose(board, cam) {
   const K = cv.matFromArray(3, 3, cv.CV_64F, cam.K), D = cv.matFromArray(1, 5, cv.CV_64F, cam.dist);
   const rv = new cv.Mat(), tv = new cv.Mat();
   try {
-    if (!cv.solvePnP(o, p, K, D, rv, tv, false, cv.SOLVEPNP_IPPE ?? 6)) return null;
+    try { if (!cv.solvePnP(o, p, K, D, rv, tv, false, cv.SOLVEPNP_IPPE ?? 6)) return null; } catch (_) { return null; }
     try { cv.solvePnPRefineLM(o, p, K, D, rv, tv, new cv.TermCriteria(3, 20, 1e-8)); } catch (_) { }
     const R = core.rotvecToR(Array.from(rv.data64F)), t = Array.from(tv.data64F);
     let e = 0; obj.forEach((X, i) => { const q = core.projectPx(X, R, t, cam.K, cam.dist); e += (q[0] - img[i][0]) ** 2 + (q[1] - img[i][1]) ** 2; });
@@ -177,19 +202,25 @@ async function compute() {
   const sizes = new Set([...core.STATIC, ...core.DYNAMIC].filter((s) => d[s]).map((s) => d[s].size.join("x")));
   if (sizes.size > 1) return msg("動画の向きか大きさが撮影ごとに違います。すべて同じ向き（縦か横）で撮り直してください", true);
   const btn = $("compute"); btn.disabled = true;
+  let stage = "準備";
   try {
-    msg("カメラを校正しています…");
+    stage = "カメラの校正"; msg("カメラを校正しています…");
     await tick();
     const cam = calibrate(core.STATIC.map((s) => d[s]));
-    msg("各コマのカメラの位置を求めています…"); await tick();
-    const caps = Object.fromEntries(core.STATIC.map((s) => [s, sequence(d[s], cam)]));
-    const dyn = Object.fromEntries(core.DYNAMIC.filter((s) => d[s]).map((s) => [s, sequence(d[s], cam)]));
+    stage = "各コマのカメラの位置"; msg("各コマのカメラの位置を求めています…"); await tick();
+    const caps = {}, dyn = {};
+    for (const s of core.STATIC) { stage = `${s} のカメラの位置`; caps[s] = sequence(d[s], cam); }
+    for (const s of core.DYNAMIC.filter((s) => d[s])) { stage = `${s} のカメラの位置`; dyn[s] = sequence(d[s], cam); }
     await tick();
-    const res = core.solveFromSequences(hand, caps, dyn, cam, { onProgress: (m) => msg(m + "…") });
+    stage = "骨格の当てはめ";
+    const res = core.solveFromSequences(hand, caps, dyn, cam, { onProgress: (m) => { stage = m; msg(m + "…"); } });
     S.result[hand] = res;
     msg("計算が終わりました");
     renderResult();
-  } catch (e) { msg("計算できませんでした：" + e.message, true); console.error(e); }
+  } catch (e) {
+    msg(`計算できませんでした（${stage}の段階）：${errText(e)}。「途中のデータを保存する」で保存したファイルを送ってください`, true);
+    console.error(e);
+  }
   finally { btn.disabled = false; }
 }
 const tick = () => new Promise((r) => setTimeout(r, 30));
@@ -275,7 +306,7 @@ document.addEventListener("click", async (e) => {
   if (t.id === "compute") compute();
   const res = S.result[S.hand];
   if (t.id === "share" && res) shareJSON(res, `handcap_params_${S.hand}.json`);
-  if (t.id === "share-raw") shareJSON({ app: "handcap-web", hand: S.hand, steps: S.data[S.hand] }, `handcap_extract_${S.hand}.json`);
+  if (t.id === "share-raw" || t.id === "save-raw") shareJSON({ app: "handcap-web", hand: S.hand, steps: S.data[S.hand] }, `handcap_extract_${S.hand}.json`);
   if (t.id === "copy" && res) { try { await navigator.clipboard.writeText(JSON.stringify(res, null, 1)); t.textContent = "コピーしました"; } catch (_) { t.textContent = "コピーできませんでした"; } }
   if (t.id === "clear") { if (t.dataset.armed) { S.data[S.hand] = {}; S.result[S.hand] = null; save(); renderSteps(); t.textContent = "この手の撮影を消す"; delete t.dataset.armed; } else { t.dataset.armed = 1; t.textContent = "もう一度押すと消します"; } }
 });
