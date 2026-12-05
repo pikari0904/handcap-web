@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.10.0-web";
+export const ALGO_VERSION = "0.11.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -191,9 +191,9 @@ export function boardSpread(obj) {
   const tr = sxx + syy, dt = Math.sqrt(Math.max(0, (sxx - syy) ** 2 + 4 * sxy * sxy));
   return tr > 0 ? Math.sqrt(Math.max(0, (tr - dt) / 2) / ((tr + dt) / 2)) : 0;
 }
-export function planarPose(obj, img, cam) {
+export function planarPose(obj, img, cam, minN = 6) {
   const n = obj.length;
-  if (n < 6) return null;
+  if (n < minN) return null;
   // 角の並びの広がり（一直線に近いと計算できない）
   const mx = obj.reduce((a, p) => a + p[0], 0) / n, my = obj.reduce((a, p) => a + p[1], 0) / n;
   let sxx = 0, syy = 0, sxy = 0;
@@ -439,14 +439,25 @@ export function fitDynamic(seq, shared, hand, f, pose0, ang0, { sigR = 12, sigT 
     if (seq.w[i].filter((v) => v > 0).length < 12) { angs.push(null); errs.push(NaN); continue; }
     const res = (_s, v) => {
       const r = resCapture(toWorld(shared, v.slice(0, 6), v.slice(6), hand), seq, f, [i]);
-      const out = new Float64Array(r.length + 10); out.set(r);
+      const out = new Float64Array(r.length + 14); out.set(r);
+      // DIP は PIP と連動して曲がる（腱の構造上、PIP を伸ばしたまま DIP だけを大きく曲げることはできない）。
+      // DIP が PIP より 25° 以上大きい解は、指先が隠れたコマの見かけの解なので罰する
+      for (let k = 0; k < 4; k++) out[r.length + 10 + k] = Math.max(0, v[6 + 4 * k + 3] - v[6 + 4 * k + 2] - 25 * D2R) / (5 * D2R) * ABD_W;
       for (let k = 0; k < 3; k++) out[r.length + k] = (v[k] - pose0[k]) / sr;
       for (let k = 3; k < 6; k++) out[r.length + k] = (v[k] - pose0[k]) / st;
       // 指の開き（外転）は構えの値に緩く寄せる（σ 15°）。真横からの撮影では奥行き方向になり、画像だけでは決まらない
       for (let k = 0; k < 4; k++) out[r.length + 6 + k] = (v[6 + 4 * k] - ang0[4 * k]) / (15 * D2R) * ABD_W;
       return out;
     };
-    const r = lm({ nS: 0, s0: [], blocks: [{ n: N_LOCAL, x0: x, res, lo, hi }], fs: 3, maxIt: 40 });
+    // 前のコマの解から始めると、一度おかしな解に入ったまま抜け出せないことがある。
+    // 構えの関節角から始めた解とも比べ、合い方（事前条件込み）の良い方を採る
+    const xRest = [...x.slice(0, 6), ...ang0.map((v, j) => Math.min(HI[j] - 1e-3, Math.max(LO[j] + 1e-3, v)))];
+    let r = null, bestC = Infinity;
+    for (const x0 of [x, xRest]) {
+      const ri = lm({ nS: 0, s0: [], blocks: [{ n: N_LOCAL, x0, res, lo, hi }], fs: 3, maxIt: 40 });
+      const c = ri.R[0].reduce((a, v) => a + Math.log1p(v * v / 9), 0);
+      if (c < bestC) { bestC = c; r = ri; }
+    }
     x = Array.from(r.xs[0]);
     angs.push(x.slice(6));
     if (poses) poses.push(x.slice(0, 6));
@@ -501,6 +512,25 @@ function filterMirrored(q, dorsalUp, hand) {
   const keep = sg.map((v, i) => (v === expect ? i : -1)).filter((i) => i >= 0);
   return { q: { ...keepFrames(q, keep), mirrored_dropped: sg.length - keep.length, orientation_flipped: flipped }, dorsalUp: flipped ? !dorsalUp : dorsalUp };
 }
+// 動きの撮影の掌の位置と向きを、コマごとに手首と 4 本の MCP（ほぼ一つの面に乗る 5 点）から直接求める。
+// 構え（紙の上）の姿勢から当てはめを始めると、台の上の手では別の解に落ちることがあるため（2026-12-05、3o で発生）
+function palmPosesDirect(q, shared, hand, f, ang0) {
+  const P = toWorld(shared, [0, 0, 0, 0, 0, 0], ang0, hand), idx = [0, 5, 9, 13, 17];
+  const obj = idx.map((j) => P[j]), cam = { K: [f, 0, 0, 0, f, 0, 0, 0, 1], dist: [0, 0, 0, 0, 0] };
+  const out = [];
+  q.Rs.forEach((Rb, i) => {
+    if (idx.some((j) => !(q.w[i][j] > 0))) return;
+    const p = planarPose(obj, idx.map((j) => [q.obs[i][j][0] * f, q.obs[i][j][1] * f]), cam, 5);
+    if (!p || p.err > 15) return;
+    // 掌 → カメラ（p）と 紙 → カメラ（Rb, tb）から 掌 → 紙
+    const RbT = [Rb[0], Rb[3], Rb[6], Rb[1], Rb[4], Rb[7], Rb[2], Rb[5], Rb[8]];
+    const R = [0, 1, 2].flatMap((r) => [0, 1, 2].map((c) => RbT[3 * r] * p.R[c] + RbT[3 * r + 1] * p.R[3 + c] + RbT[3 * r + 2] * p.R[6 + c]));
+    const t = mv(RbT, sub(p.t, q.ts[i]));
+    out.push([...RtoRotvec(R), ...t]);
+  });
+  return out;
+}
+
 // 動きの撮影の左右の取り違え：構えの手の形から、各コマで見えるはずの「手首→人差し指 MCP」「手首→小指 MCP」の
 // 並び順を予測して比べる。真横に近い向き（三角形がつぶれて見える）のコマは並び順が当てにならないので除かない
 function filterMirroredDyn(q, shared, pose0, ang0, hand) {
@@ -565,16 +595,46 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     if (dq.Rs.length > 150) dq = { ...keepFrames(dq, evenly(dq.Rs.length, 150)), frames_total: dq.frames_total, board_seen: dq.board_seen };  // 計算を軽くする
     // 手首の点は前腕側にあり、台に載せると手首の曲がりで掌に対して動く。動きの撮影では重みを下げる
     dq = { ...dq, w: dq.w.map((w) => w.map((v, j) => (j === 0 ? v * WRIST_W_DYN : v))) };
-    const fm = filterMirroredDyn(dq, st.shared, pose0, rest, hand);
+    // 台の上の掌の位置と向きの初期値：コマごとに直接求めた値の中央値（求まらなければ構えの値）
+    // 5 点がほぼ一つの面に乗るので、裏返った解（手の甲が下）も出る。手の甲が上を向く解だけを使う
+    const directAll = palmPosesDirect(dq, st.shared, hand, f, rest);
+    const direct = directAll.filter((v) => rotvecToR(v.slice(0, 3))[8] < -0.3);
+    const medPose = (L) => (L.length >= 5 ? pose0.map((_, i) => median(L.map((q) => q[i]))) : null);
+    const cands = [pose0, medPose(direct), medPose(directAll)];
+    // 初期値の候補（構えの姿勢、直接求めた姿勢）から、先頭の当てはめの誤差が小さい方を選ぶ
+    const headQ = keepFrames(dq, evenly(dq.Rs.length, Math.min(dq.Rs.length, 12)));
+    let poseInit = pose0, bestE = Infinity;
+    for (const cand of cands.filter(Boolean)) {
+      const r0 = fitDynamic(headQ, st.shared, hand, f, cand, rest, { sigR: 60, sigT: 200 });
+      const e0 = median(r0.errs.filter(Number.isFinite));
+      if (e0 < bestE) { bestE = e0; poseInit = cand; }
+    }
+    const fm = filterMirroredDyn(dq, st.shared, poseInit, rest, hand);
     dyn[s] = Object.assign(fm, { frames_total: dyn[s].frames_total, board_seen: dyn[s].board_seen });
     orient[s] = { flipped: false, mirrored: fm.mirrored_dropped };
     // 動きの撮影は台座の上で行うので、掌の位置は構え（紙の上）と違う。最初のコマを緩い条件で当てはめて求め直す
-    const head = keepFrames(dyn[s], evenly(Math.min(dyn[s].Rs.length, 40), Math.min(dyn[s].Rs.length, 12)));
+    const head = keepFrames(dyn[s], evenly(dyn[s].Rs.length, Math.min(dyn[s].Rs.length, 12)));
     const ps = [];
-    fitDynamic(head, st.shared, hand, f, pose0, rest, { sigR: 60, sigT: 200, poses: ps });
-    const pose0d = ps.length ? pose0.map((_, i) => median(ps.map((q) => q[i]))) : pose0;
+    fitDynamic(head, st.shared, hand, f, poseInit, rest, { sigR: 60, sigT: 200, poses: ps });
+    const pose0d = ps.length ? pose0.map((_, i) => median(ps.map((q) => q[i]))) : poseInit;
     const r = fitDynamic(dyn[s], st.shared, hand, f, pose0d, rest);
-    const good = r.angs.filter(Boolean);
+    // 当てはめの誤差が大きいコマ（中央値の 3 倍かつ 8 px 超）は可動域に使わない
+    const eMed = median(r.errs.filter(Number.isFinite)), eLim = Math.max(8, 3 * eMed);
+    // 親指が指に重なって写るコマでは、その指の点の位置が当てにならない（隠れた指を検出器が推測で置く）。
+    // 画像上で親指の先の 3 点が、その指の PIP・DIP・指先の近く（手首〜中指 MCP の長さの 15% 以内）にあれば、その指の角度は可動域に使わない
+    const occl = (ob) => {
+      const sc = Math.hypot(ob[9][0] - ob[0][0], ob[9][1] - ob[0][1]) * 0.15;
+      return [0, 1, 2, 3].map((k) => [2, 3, 4].some((a) => [6, 7, 8].some((b) => {
+        const pa = ob[a], pb = ob[b + 4 * k]; return Math.hypot(pa[0] - pb[0], pa[1] - pb[1]) < sc;
+      })));
+    };
+    const good = [];
+    r.angs.forEach((a, i) => {
+      if (!a || !(r.errs[i] <= eLim)) return;
+      const oc = occl(dyn[s].obs[i]), row = Array.from(a);
+      oc.forEach((o, k) => { if (o) for (let j = 0; j < 4; j++) row[4 * k + j] = NaN; });
+      good.push(row);
+    });
     if (good.length) { const m = medfilt(good); m.cap = s; dynA.push(m); }
     dynRaw[s] = r.angs.map((a, i) => (a ? { e: Math.round(r.errs[i] * 10) / 10, a: deg(a) } : null));
     const e = r.errs.filter(Number.isFinite);
@@ -585,7 +645,8 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
   // 指の開き（外転）は、真横から（3s）では奥行き方向になって決まらないので、3o があれば 3o だけから取る
   const ABD_IDX = new Set([0, 4, 8, 12]), abdSrc = dynA.filter((m) => m.cap === "s3o").flat();
   const src = (i) => (ABD_IDX.has(i) && abdSrc.length ? abdSrc : all);
-  const lo = all[0].map((_, i) => Math.min(...src(i).map((a) => a[i]))), hi = all[0].map((_, i) => Math.max(...src(i).map((a) => a[i])));
+  const fin = (i) => src(i).map((a) => a[i]).filter(Number.isFinite);
+  const lo = all[0].map((_, i) => Math.min(...fin(i))), hi = all[0].map((_, i) => Math.max(...fin(i)));
   const romNotes = [];
   if (dynA.length) {
     const maxMcp = Math.max(...[1, 5, 9, 13].map((i) => hi[i])) * R2D, maxPip = Math.max(...[2, 6, 10, 14].map((i) => hi[i])) * R2D;
