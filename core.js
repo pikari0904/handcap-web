@@ -1,7 +1,7 @@
 // handcap の計算部分（ブラウザと Node の両方で動く。外部ライブラリなし）
 // Python 版 handcap/{handmodel,fit,pipeline}.py を移したもの。座標の決まりは handcap/board.py と同じ。
 
-export const ALGO_VERSION = "0.11.0-web";
+export const ALGO_VERSION = "0.12.0-web";
 export const SHEET = { cols: 15, rows: 10, sq: 17, mk: 12, dict: "DICT_4X4_100", ox: 21, oy: 20, legacy: false };
 export const STATIC = ["s1a", "s1b", "s2a", "s2b", "s2p"];
 export const DYNAMIC = ["s3s", "s3o"];
@@ -587,7 +587,7 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
   const rest = avg(restKeys.map((s) => A[s])), pose0 = avg(restKeys.map((s) => P[s]));
   const restDiff = restKeys.length === 2 ? Math.max(...A.s2a.map((v, i) => Math.abs(v - A.s2b[i]))) * R2D : null;
 
-  const dynA = [], dynQ = {}, dynRaw = {};
+  const dynA = [], dynQ = {}, dynRaw = {}, dynPose = {};
   for (const s of DYNAMIC) {
     if (!dyn[s]) continue;
     onProgress && onProgress(`${s}：コマごとに関節角を当てはめています`);
@@ -617,6 +617,7 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     const ps = [];
     fitDynamic(head, st.shared, hand, f, poseInit, rest, { sigR: 60, sigT: 200, poses: ps });
     const pose0d = ps.length ? pose0.map((_, i) => median(ps.map((q) => q[i]))) : poseInit;
+    dynPose[s] = pose0d;
     const r = fitDynamic(dyn[s], st.shared, hand, f, pose0d, rest);
     // 当てはめの誤差が大きいコマ（中央値の 3 倍かつ 8 px 超）は可動域に使わない
     const eMed = median(r.errs.filter(Number.isFinite)), eLim = Math.max(8, 3 * eMed);
@@ -653,6 +654,17 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
     if (maxMcp < 70 || maxPip < 80) romNotes.push(`動きの撮影で、強く握った形が捉えられていない（MCP の最大 ${maxMcp.toFixed(0)}°、PIP の最大 ${maxPip.toFixed(0)}°。握りこぶしでは指が隠れ、手の検出が追いつかないことが多い）。曲げる側の可動域の上限は小さめに出ている可能性がある`);
     const nb = [...ABD_IDX].filter((i) => Math.abs(lo[i] - LO[i]) < 0.02 || Math.abs(hi[i] - HI[i]) < 0.02).length;
     if (nb) romNotes.push(`指の開き（外転）の可動域が ${nb} 本の指で上限・下限（±35°）に達している。当てはめが不安定な可能性がある`);
+    // 曲げ伸ばしの関節が、当てはめの範囲の端に達したもの（その値は当てはめの範囲で決まっており、測れていない）
+    const JN = ["MCP", "PIP", "DIP"], FN = ["人差し指", "中指", "薬指", "小指"], hit = [];
+    for (let k = 0; k < 4; k++) for (let j = 1; j < 4; j++) {
+      const i = 4 * k + j;
+      if (Math.abs(lo[i] - LO[i]) < 0.02) hit.push(`${FN[k]}の ${JN[j - 1]} の下限`);
+      if (Math.abs(hi[i] - HI[i]) < 0.02) hit.push(`${FN[k]}の ${JN[j - 1]} の上限`);
+    }
+    if (hit.length) romNotes.push(`可動域が当てはめの範囲の端に達している（${hit.join("、")}）。その値は測れておらず、範囲の端の値になっている`);
+    // PIP の最大屈曲は一般に 100〜110° 程度。大きく超えるときは知らせる
+    const bigPip = [0, 1, 2, 3].filter((k) => hi[4 * k + 2] * R2D > 115).map((k) => `${FN[k]} ${(hi[4 * k + 2] * R2D).toFixed(0)}°`);
+    if (bigPip.length) romNotes.push(`PIP の最大屈曲が一般的な値（100〜110°程度）より大きい（${bigPip.join("、")}）。指先が隠れたコマで大きめに出ている可能性がある`);
   }
   const fingers = {};
   FINGERS.forEach((fn, k) => {
@@ -681,6 +693,6 @@ export function solveFromSequences(hand, caps, dyn, cam, { onProgress } = {}) {
       dynamic: dynQ,
       rest_repeatability_max_deg: restDiff == null ? null : r1(restDiff),
     },
-    intermediate: { camera: { K: cam.K, dist: cam.dist }, shared: st.shared, static_poses: P, static_angles_rad: A, dynamic_angles_deg: dynRaw },
+    intermediate: { camera: { K: cam.K, dist: cam.dist }, shared: st.shared, static_poses: P, static_angles_rad: A, dynamic_angles_deg: dynRaw, dynamic_poses: dynPose },
   };
 }
